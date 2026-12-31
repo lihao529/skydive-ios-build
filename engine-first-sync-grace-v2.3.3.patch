@@ -1,5 +1,5 @@
 diff --git a/app/ios/Runner/EngineChannel.swift b/app/ios/Runner/EngineChannel.swift
-index 03d8504..204b877 100644
+index 03d8504..972d03b 100644
 --- a/app/ios/Runner/EngineChannel.swift
 +++ b/app/ios/Runner/EngineChannel.swift
 @@ -301,12 +301,15 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
@@ -181,17 +181,20 @@ index 03d8504..204b877 100644
    private var lastStart: (env: [String: String], visualReplies: Bool)?
    private var initialized = false
  
-@@ -720,6 +765,26 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -720,6 +765,29 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
      try? target.setResourceValues(values)
    }
  
 +
 +  // Seed preinstalled plugins into the web profile once.
-+  // Existing installs (user-managed) are left untouched. Seeding only
-+  // installs/enables; dsh-purge patches still need manual Apply.
++  // Existing installs (user-managed) are left untouched. The engine claims
++  // seeded directories into the plugin store layout on first start and
++  // leaves a marker; the marker also stops reseeding after an uninstall.
 +  private func seedPreinstalledPlugins() {
 +    let fm = FileManager.default
 +    for name in ["dsh-go-workbuddy-optimize", "dsh-purge"] {
++      let marker = dshHome.appendingPathComponent("profiles/web/.preinstalled-seeded-\(name)")
++      guard !fm.fileExists(atPath: marker.path) else { continue }
 +      guard let bundled = Bundle.main.url(forResource: name, withExtension: nil, subdirectory: "dsh-runtime/plugins") else { continue }
 +      let dest = dshHome.appendingPathComponent("profiles/web/node_modules/\(name)", isDirectory: true)
 +      guard !fm.fileExists(atPath: dest.path) else { continue }
@@ -208,7 +211,7 @@ index 03d8504..204b877 100644
    // MARK: Paths
  
    private var home: URL { guestRoot.appendingPathComponent("root", isDirectory: true) }
-@@ -932,7 +997,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -932,7 +1000,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
      let exitedMessage: String? =
        !exitedUnasked ? nil
        : state["exitCode"] as? Int == 70 ? "本机引擎内存用完了，已经停下，可以重新启动。" : "本机引擎已退出，可以重新启动。"
@@ -217,7 +220,7 @@ index 03d8504..204b877 100644
      let shownError: String? = lastError ?? setupError ?? errorMessage ?? exitedMessage ?? lifecycleMessage
      let liveUrl: String? = active ? baseUrl : nil
      let liveToken: String? = active ? token : nil
-@@ -978,7 +1043,24 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -978,7 +1046,24 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
  
    private func lifecycleChanged() {
      let error = lifecycle.failure
@@ -243,7 +246,7 @@ index 03d8504..204b877 100644
      lastLifecycleError = error
      emitStatus()
      if error == nil, let acknowledged = lifecycle.status()["acknowledgedRevision"] as? Int {
-@@ -1138,6 +1220,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1138,6 +1223,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
      if let mode, mode != "normal" {
        throw EngineFailure("ios_unsupported", "iOS 宿主没有安全模式。")
      }
@@ -252,7 +255,7 @@ index 03d8504..204b877 100644
      let environment = try validated(env)
      let phase = native?.currentState()["phase"] as? String ?? "idle"
      if phase == "starting" || phase == "running" || pending == "start" { return }
-@@ -1173,6 +1257,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1173,6 +1260,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
          try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
        }
        try writeInstructions(visualReplies: visualReplies)
@@ -260,7 +263,7 @@ index 03d8504..204b877 100644
        let migrated = ProfilePatchMigration.migrate(dshHome: dshHome)
        if !migrated.isEmpty {
          _ = appendLog("[dsh-app] migrated deprecated DSH 0.3 config key(s): " + migrated.joined(separator: ", "), stream: "system")
-@@ -1268,11 +1353,19 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1268,11 +1356,19 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
      emitStatus()
    }
  
@@ -282,7 +285,7 @@ index 03d8504..204b877 100644
      retirePhone()
      lifecycle.runtime(baseUrl: nil, token: nil)
      skills.stop(runtimeGeneration: runtimeGeneration)
-@@ -1353,8 +1446,10 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1353,8 +1449,10 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
        lastErrorCode = errorCode
        emitStatus()
      }
@@ -295,19 +298,23 @@ index 03d8504..204b877 100644
          try begin(next.env, visualReplies: next.visualReplies)
        } catch {
 diff --git a/runtime/boot/local-web.mjs b/runtime/boot/local-web.mjs
-index 2b427c6..021da64 100644
+index 2b427c6..465d73d 100644
 --- a/runtime/boot/local-web.mjs
 +++ b/runtime/boot/local-web.mjs
-@@ -2,7 +2,7 @@
+@@ -1,9 +1,10 @@
+ // All local launch modes prepare the same profile before the CLI reads its bundles.
  // Keep this outside the optional boot cache: a failed profile write must fail startup.
  import './boot-cache.mjs';
- import { existsSync } from 'node:fs';
+-import { existsSync } from 'node:fs';
 -import { mkdir, readFile, stat } from 'node:fs/promises';
++import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 +import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
  import { dirname, join } from 'node:path';
++import { randomUUID } from 'node:crypto';
  
  const [{ initProfile, readProfileManifest, resolveProfileDir }, { PROFILE_TEMPLATES }, { withFileLock, writeFileAtomic }, { isMap, isSeq, parseDocument }] =
-@@ -72,6 +72,7 @@ if (name !== 'web') {
+   await Promise.all([
+@@ -72,6 +73,7 @@ if (name !== 'web') {
  const dir = resolveProfileDir(name);
  const filename = join(dir, 'package.json');
  const bundle = '@deepseek-ai/dsh-client-ui-exec-host';
@@ -315,7 +322,7 @@ index 2b427c6..021da64 100644
  await mkdir(dir, { recursive: true });
  await withFileLock(filename, async () => {
    if (!existsSync(filename)) initProfile(dir, PROFILE_TEMPLATES.web.bundles);
-@@ -84,12 +85,50 @@ await withFileLock(filename, async () => {
+@@ -84,12 +86,111 @@ await withFileLock(filename, async () => {
    }
    const bundles = profile.bundles ?? [];
    if (!Array.isArray(bundles)) throw new Error('dsh-app: web profile bundles must be an array');
@@ -363,7 +370,68 @@ index 2b427c6..021da64 100644
 +    console.warn('[dsh-app] dsh-purge auto-apply seed failed:', String(error?.message ?? error));
 +  }
 +}
++// The iOS host seeds preinstalled plugins as plain directories under
++// node_modules, but the plugin installer only recognises its own layout
++// (.plugin-manager/ohos/generations/<gen>/package-0/node_modules/<name>
++// registered in active.json) and refuses to touch foreign directories.
++// Claim seeded directories into that layout once, before the profile is
++// read. A marker file stops the host reseeding after a user uninstall.
++function claimPreinstalled(profileDir) {
++  const storeRoot = join(profileDir, '.plugin-manager', 'ohos');
++  const activePath = join(storeRoot, 'active.json');
++  let packages = {};
++  if (existsSync(activePath)) {
++    const value = JSON.parse(readFileSync(activePath, 'utf8'));
++    if (value?.schema !== 1 || !value.packages || typeof value.packages !== 'object' || Array.isArray(value.packages)) {
++      throw new Error('active.json schema invalid');
++    }
++    packages = value.packages;
++  }
++  const writeActive = () => {
++    mkdirSync(storeRoot, { recursive: true, mode: 0o700 });
++    const temporary = join(storeRoot, `.active-${randomUUID()}`);
++    writeFileSync(temporary, `${JSON.stringify({ schema: 1, packages })}\n`, { mode: 0o600 });
++    renameSync(temporary, activePath);
++  };
++  for (const plugin of preinstalled) {
++    const marker = join(profileDir, `.preinstalled-seeded-${plugin.name}`);
++    if (packages[plugin.name] !== undefined) {
++      if (!existsSync(marker)) writeFileSync(marker, new Date().toISOString() + '\n');
++      continue;
++    }
++    const source = join(profileDir, 'node_modules', plugin.name);
++    const info = existsSync(source) ? lstatSync(source) : null;
++    if (!info) continue;
++    if (!info.isDirectory() || info.isSymbolicLink()) {
++      console.warn(`[dsh-app] preinstalled ${plugin.name} seed is not a plain directory, left untouched`);
++      continue;
++    }
++    const manifest = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'));
++    if (manifest.name !== plugin.name) {
++      console.warn(`[dsh-app] preinstalled ${plugin.name} seed manifest mismatch, left untouched`);
++      continue;
++    }
++    const generation = `generation-${randomUUID().replaceAll('-', '')}`;
++    const target = `${generation}/package-0/node_modules/${plugin.name}`;
++    const destination = join(storeRoot, 'generations', target);
++    mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
++    renameSync(source, destination);
++    packages[plugin.name] = target;
++    try {
++      writeActive();
++    } catch (error) {
++      delete packages[plugin.name];
++      renameSync(destination, source);
++      rmSync(join(storeRoot, 'generations', generation), { recursive: true, force: true });
++      throw error;
++    }
++    writeFileSync(marker, new Date().toISOString() + '\n');
++    console.log(`[dsh-app] preinstalled ${plugin.name} claimed into plugin store`);
++  }
++}
  if (name === 'web') {
++  try { claimPreinstalled(dir); }
++  catch (error) { console.warn('[dsh-app] preinstalled claim failed:', String(error?.message ?? error)); }
 +  await seedPurgeAutoApply(dir);
    const homePatch = join(dirname(dirname(dir)), 'cordis.patch.yml');
    if (existsSync(homePatch)) {
