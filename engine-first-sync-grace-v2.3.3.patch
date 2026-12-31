@@ -1,0 +1,215 @@
+diff --git a/app/ios/Runner/EngineChannel.swift b/app/ios/Runner/EngineChannel.swift
+index 03d8504..551330e 100644
+--- a/app/ios/Runner/EngineChannel.swift
++++ b/app/ios/Runner/EngineChannel.swift
+@@ -301,12 +301,15 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+   private var retryDelay = 1.0
+   private var retry: DispatchWorkItem?
+   private var task: URLSessionTask?
+-  private var failures = 0
++  private var refusals = 0
++  private var firstSyncDeadline: DispatchTime?
++  private var everAcknowledged = false
++  private var lastStage = "none"
+ 
+   private let queue: DispatchQueue
+   private let updateNative: (Bool, Bool) -> Void
+   private let changed: () -> Void
+-  private let lostServer: () -> Void
++  private let lostServer: (String) -> Void
+   private lazy var session: URLSession = {
+     let configuration = URLSessionConfiguration.ephemeral
+     configuration.httpCookieStorage = nil
+@@ -319,7 +322,7 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+   }()
+ 
+   init(queue: DispatchQueue, updateNative: @escaping (Bool, Bool) -> Void,
+-       changed: @escaping () -> Void, lostServer: @escaping () -> Void) {
++       changed: @escaping () -> Void, lostServer: @escaping (String) -> Void) {
+     self.queue = queue
+     self.updateNative = updateNative
+     self.changed = changed
+@@ -368,7 +371,7 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+     updateNative(foreground, continued)
+     resetRetry()
+     revision += 1
+-    failures = 0
++    refusals = 0
+     push()
+   }
+ 
+@@ -383,7 +386,9 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+     requested = -1
+     acknowledged = -1
+     failure = nil
+-    failures = 0
++    refusals = 0
++    everAcknowledged = false
++    firstSyncDeadline = baseUrl == nil ? nil : .now() + 60
+     push()
+     if baseUrl == nil { changed() }
+   }
+@@ -412,11 +417,17 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+       guard let self, current() else { return }
+       if let code {
+         self.failure = code
+-        self.failures += 1
+-        // Sockets don't always survive a long suspension. When the listener is gone and
+-        // the person is looking at the app, the only way back is a new run.
+-        if code == "ios_lifecycle_unavailable", self.foreground, self.failures >= 2 {
+-          self.lostServer()
++        // #4556 backport: only consecutive connection refusals prove the
++        // listener is gone. A busy JS loop times out while healthy, and
++        // timeouts must not count toward restart.
++        self.refusals = code == "ios_lifecycle_cannot_connect" ? self.refusals + 1 : 0
++        let inFirstSyncGrace = self.foreground && !self.everAcknowledged && (self.firstSyncDeadline.map { DispatchTime.now() < $0 } ?? false)
++        // Refusals inside the grace window must not accumulate: the first
++        // refusal after expiry would otherwise restart instantly without
++        // fresh evidence. Only post-grace refusals count toward lostServer.
++        if inFirstSyncGrace { self.refusals = 0 }
++        if self.foreground, self.refusals >= 2, !inFirstSyncGrace {
++          self.lostServer("stage=\(self.lastStage) code=\(code) generation=\(generation) revision=\(revision) everAck=\(self.everAcknowledged)")
+           return
+         }
+         let item = DispatchWorkItem { [weak self] in
+@@ -426,12 +437,17 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+           self.push()
+         }
+         self.retry = item
+-        self.queue.asyncAfter(deadline: .now() + self.retryDelay, execute: item)
++        // Poll briskly during first-sync grace so sync lands as soon as the
++        // listener is up, instead of backing off to 30s.
++        let delay = inFirstSyncGrace ? min(self.retryDelay, 4) : self.retryDelay
++        self.queue.asyncAfter(deadline: .now() + delay, execute: item)
+         self.retryDelay = min(self.retryDelay * 2, 30)
+       } else {
+         self.acknowledged = revision
++        self.everAcknowledged = true
++        self.firstSyncDeadline = nil
+         self.failure = nil
+-        self.failures = 0
++        self.refusals = 0
+       }
+       self.changed()
+     }
+@@ -445,16 +461,37 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+     }
+   }
+ 
++  // #4556 backport: classify transport errors; only cannotConnectToHost /
++  // underlying ECONNREFUSED mean the listener is gone.
++  private static func transportFailure(_ error: Error?) -> String {
++    guard let error = error as NSError? else { return "ios_lifecycle_unavailable" }
++    if error.domain == NSURLErrorDomain, error.code == NSURLErrorCannotConnectToHost {
++      return "ios_lifecycle_cannot_connect"
++    }
++    if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError,
++       underlying.domain == NSPOSIXErrorDomain, underlying.code == Int(ECONNREFUSED) {
++      return "ios_lifecycle_cannot_connect"
++    }
++    return "ios_lifecycle_unavailable"
++  }
++
++  private func requestTimeout() -> TimeInterval {
++    guard foreground, !everAcknowledged, let deadline = firstSyncDeadline else { return 4 }
++    return min(15, max(4, Double(deadline.uptimeNanoseconds &- DispatchTime.now().uptimeNanoseconds) / 1_000_000_000))
++  }
++
+   private func authenticate(origin: String, token: String, current: @escaping () -> Bool, done: @escaping (String?) -> Void) {
++    lastStage = "auth-get"
+     var allowed = CharacterSet.alphanumerics
+     allowed.insert(charactersIn: "-_")
+     guard let encoded = token.addingPercentEncoding(withAllowedCharacters: allowed),
+       let url = URL(string: origin + "/?token=" + encoded)
+     else { return done("ios_lifecycle_endpoint") }
+-    let request = URLRequest(url: url)
++    var request = URLRequest(url: url)
++    request.timeoutInterval = requestTimeout()
+     task = session.dataTask(with: request) { [weak self] _, response, error in
+       guard let self, current() else { return }
+-      guard error == nil, let http = response as? HTTPURLResponse else { return done("ios_lifecycle_unavailable") }
++      guard error == nil, let http = response as? HTTPURLResponse else { return done(Self.transportFailure(error)) }
+       let header = http.value(forHTTPHeaderField: "Set-Cookie") ?? ""
+       let matches = header.regexMatches(#"dsh-auth-[A-Za-z0-9_-]+=[A-Za-z0-9_.-]+"#)
+       guard http.statusCode == 303, matches.count == 1 else { return done("ios_lifecycle_auth") }
+@@ -465,8 +502,10 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+   }
+ 
+   private func send(origin: String, revision: Int, current: @escaping () -> Bool, done: @escaping (String?) -> Void) {
++    lastStage = "lifecycle-post"
+     guard let url = URL(string: origin + "/dsh-go/v1/lifecycle"), let cookie else { return done("ios_lifecycle_endpoint") }
+     var request = URLRequest(url: url)
++    request.timeoutInterval = requestTimeout()
+     request.httpMethod = "POST"
+     request.setValue(cookie, forHTTPHeaderField: "Cookie")
+     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+@@ -481,7 +520,7 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+     request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+     task = session.dataTask(with: request) { [weak self] data, response, error in
+       guard let self, current() else { return }
+-      guard error == nil, let http = response as? HTTPURLResponse else { return done("ios_lifecycle_unavailable") }
++      guard error == nil, let http = response as? HTTPURLResponse else { return done(Self.transportFailure(error)) }
+       if http.statusCode == 401 { self.cookie = nil }
+       guard http.statusCode == 200, let data,
+         let ack = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+@@ -538,7 +577,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+       self?.native?.updateLifecycle(foreground: foreground, continued: continued)
+     },
+     changed: { [weak self] in self?.lifecycleChanged() },
+-    lostServer: { [weak self] in self?.restartAfterLostServer() })
++    lostServer: { [weak self] reason in self?.restartAfterLostServer(reason: reason) })
+ 
+   private var sink: FlutterEventSink?
+   private var archive: RuntimeArchive?
+@@ -561,6 +600,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+   private var lastExitCode: Int?
+   private var lastErrorCode = ""
+   private var queuedStart: (env: [String: String], visualReplies: Bool)?
++  private var autoRestarts = 0
++  private var restartNotBefore: DispatchTime?
+   private var lastStart: (env: [String: String], visualReplies: Bool)?
+   private var initialized = false
+ 
+@@ -1138,6 +1179,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+     if let mode, mode != "normal" {
+       throw EngineFailure("ios_unsupported", "iOS 宿主没有安全模式。")
+     }
++    autoRestarts = 0
++    restartNotBefore = nil
+     let environment = try validated(env)
+     let phase = native?.currentState()["phase"] as? String ?? "idle"
+     if phase == "starting" || phase == "running" || pending == "start" { return }
+@@ -1268,11 +1311,19 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+     emitStatus()
+   }
+ 
+-  private func restartAfterLostServer() {
++  private func restartAfterLostServer(reason: String) {
+     guard let lastStart, !requestedStop, pending == nil,
+       native?.currentState()["phase"] as? String == "running"
+     else { return }
+-    appendLog("本机引擎的本地服务在后台被系统回收，正在重新启动。", stream: "system")
++    // Bound consecutive auto-restarts so a listener that never comes up
++    // cannot cycle forever; manual start resets the counter in start().
++    autoRestarts += 1
++    guard autoRestarts <= 3 else {
++      appendLog("本机引擎本地服务连续失联（\(reason)），已达自动重启上限，停止自动重启，请手动启动。stop 发起方=客户端判失联。", stream: "system")
++      return
++    }
++    restartNotBefore = .now() + Double(autoRestarts * 5)
++    appendLog("连续两次无法连接本机引擎的本地服务（\(reason)，第 \(autoRestarts) 次自动重启），客户端主动停止 Node 并重新启动，非系统回收。", stream: "system")
+     retirePhone()
+     lifecycle.runtime(baseUrl: nil, token: nil)
+     skills.stop(runtimeGeneration: runtimeGeneration)
+@@ -1353,8 +1404,10 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+       lastErrorCode = errorCode
+       emitStatus()
+     }
+-    if phase == "exited" || phase == "error", let next = queuedStart {
++    if phase == "exited" || phase == "error", let next = queuedStart,
++       restartNotBefore.map({ DispatchTime.now() >= $0 }) ?? true {
+       queuedStart = nil
++      restartNotBefore = nil
+       do {
+         try begin(next.env, visualReplies: next.visualReplies)
+       } catch {

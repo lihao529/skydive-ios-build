@@ -1,32 +1,54 @@
+# DSH Go v2.3.3 + engine first-sync grace fix, unsigned IPA for SideStore.
+# Build-repo pattern (same as Skydive): clone upstream at the v2.3.3 tag,
+# apply engine-first-sync-grace-v2.3.3.patch, build unsigned.
+# Aligned with v2.3.3 .github/workflows/ios-compile.yml compile job:
+# Flutter 3.47.7, Xcode 26.6, l10n merge + gen-l10n, Rust toolchain for
+# tooling/ios/build-phone-self-runner.sh. No build retry (quota).
 workflows:
-  skydive-ipa:
-    name: Skydive third-party model IPA
+  dsh-go-ios:
+    name: DSH Go iOS unsigned (v2.3.3 + grace fix)
+    max_build_duration: 120
     instance_type: mac_mini_m2
-    max_build_duration: 90
+    environment:
+      flutter: 3.47.7
+      xcode: 26.6
     scripts:
-      - name: Prepare build tools
+      - name: Clone upstream v2.3.3 and apply grace patch
         script: |
-          brew install xcodegen ripgrep
-          if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+          for i in 1 2 3; do
+            git clone --depth 1 --branch v2.3.3 https://github.com/ccch1mneyyy/dsh-Go.git upstream && break || sleep 15
+          done
+          git -C upstream apply --check ../engine-first-sync-grace-v2.3.3.patch
+          git -C upstream apply ../engine-first-sync-grace-v2.3.3.patch
+          git -C upstream diff --stat
+      - name: Install Rust toolchain (retry download)
+        script: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            for i in 1 2 3; do
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh && break || sleep 15
+            done
             sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path
           fi
           export PATH="$HOME/.cargo/bin:$PATH"
-          rustc --version
-      - name: Clone upstream and patch
+          cargo --version
+      - name: Resolve dependencies (retry)
         script: |
-          git clone https://github.com/JuanQuenga/skydive-ios.git upstream
-          git -C upstream checkout 10456012c84261a648005dc594c07bde4c5a5370
-          python3 patch_free_account.py upstream
-          python3 patch_third_party.py upstream
-          git -C upstream diff --stat
-      - name: Build unsigned IPA
+          flutter --version
+          python3 upstream/app/tool/l10n_merge.py --no-gen
+          cd upstream/app
+          for i in 1 2 3; do flutter pub get --enforce-lockfile && break || sleep 15; done
+          flutter gen-l10n
+      - name: Build unsigned
         script: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cd upstream
-          bash Scripts/build-macos.sh || echo "build script exited non-zero; checking for packaged IPA"
-          test -f .build/cell-use-demo-unsigned.ipa
-          cp .build/cell-use-demo-unsigned.ipa ../Skydive-thirdparty-unsigned.ipa
-          ls -lh ../Skydive-thirdparty-unsigned.ipa
+          cd upstream/app
+          bash ../tooling/ios/build.sh --release --no-codesign
+      - name: Package IPA
+        script: |
+          ls upstream/app/build/ios/iphoneos/
+          mkdir -p artifacts/Payload
+          cp -R upstream/app/build/ios/iphoneos/Runner.app artifacts/Payload/
+          cd artifacts && zip -qry DSH-Go-2.3.3-grace-unsigned.ipa Payload
+          ls -lh DSH-Go-2.3.3-grace-unsigned.ipa
     artifacts:
-      - Skydive-thirdparty-unsigned.ipa
+      - artifacts/*.ipa
