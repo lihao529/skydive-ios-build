@@ -1,26 +1,34 @@
-# DSH Go v2.3.3 + engine first-sync grace fix, unsigned IPA for SideStore.
-# Build-repo pattern (same as Skydive): clone upstream at the v2.3.3 tag,
-# apply engine-first-sync-grace-v2.3.3.patch, build unsigned.
-# Aligned with v2.3.3 .github/workflows/ios-compile.yml compile job:
-# Flutter 3.47.7, Xcode 26.6, l10n merge + gen-l10n, Rust toolchain for
-# tooling/ios/build-phone-self-runner.sh. No build retry (quota).
+# DSH Go v2.3.3 + grace fix + embedded local engine, unsigned IPA.
+# Follows upstream ios-compile.yml engine job archive_only path:
+# prepare-engine.sh (NodeMobile + runtime.zip), iSH guest addon for
+# iphoneos, then check-archive.sh which verifies engine frameworks
+# inside the app and produces the unsigned IPA. Without prepare-engine
+# the app builds remote-only ("本机" greyed out) - that was the bug.
+# Engine version is pinned by upstream composition.json
+# (dshVersion 0.3.0-rc.2, Node 24.22.1); that is also what upstream
+# main pins. npm latest @deepseek-ai/dsh is newer but incompatible
+# with the locked composition/patches, so do not bump it here.
 workflows:
   dsh-go-ios:
-    name: DSH Go iOS unsigned (v2.3.3 + grace fix)
+    name: DSH Go iOS unsigned (v2.3.3 + grace fix + engine)
     max_build_duration: 120
     instance_type: mac_mini_m2
     environment:
       flutter: 3.47.7
       xcode: 26.6
+      vars:
+        RUNNER_TEMP: /tmp/dsh-runner-temp
     scripts:
       - name: Clone upstream v2.3.3 and apply grace patch
         script: |
+          mkdir -p "$RUNNER_TEMP"
           for i in 1 2 3; do
             git clone --depth 1 --branch v2.3.3 https://github.com/ccch1mneyyy/dsh-Go.git upstream && break || sleep 15
           done
           git -C upstream apply --check ../engine-first-sync-grace-v2.3.3.patch
           git -C upstream apply ../engine-first-sync-grace-v2.3.3.patch
           git -C upstream diff --stat
+          grep -E '"dshVersion"|"nodeVersion"' upstream/runtime/ohos/package/composition.json
       - name: Install Rust toolchain (retry download)
         script: |
           if ! command -v cargo >/dev/null 2>&1; then
@@ -31,6 +39,31 @@ workflows:
           fi
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo --version
+      - name: Prepare local engine (NodeMobile + runtime)
+        script: |
+          cd upstream
+          export DSH_IOS_ENGINE_WORK="$RUNNER_TEMP/engine-work"
+          bash tooling/ios/prepare-engine.sh
+          ls -la app/ios/Engine
+          test -f app/ios/Engine/.ready
+          test -s app/ios/Engine/runtime.zip
+          test -d app/ios/Engine/NodeMobile.xcframework
+      - name: Install iSH build tools
+        script: |
+          brew install llvm lld
+          python3 -m venv "$RUNNER_TEMP/ish-tools"
+          "$RUNNER_TEMP/ish-tools/bin/pip" install meson==1.7.2 ninja==1.11.1.4
+          echo "PATH=$RUNNER_TEMP/ish-tools/bin:$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH" >> $CM_ENV
+      - name: Build iSH guest addon (iphoneos)
+        script: |
+          cd upstream
+          out="app/ios/Engine/build/iphoneos/guest"
+          bash tooling/ios/build-guest-addon.sh iphoneos "$out"
+          for name in DshGuest DshGuestBridge; do
+            binary="$out/$name.framework/$name"
+            test -f "$binary"
+            xcrun lipo "$binary" -verify_arch arm64
+          done
       - name: Resolve dependencies (retry)
         script: |
           flutter --version
@@ -38,17 +71,24 @@ workflows:
           cd upstream/app
           for i in 1 2 3; do flutter pub get --enforce-lockfile && break || sleep 15; done
           flutter gen-l10n
-      - name: Build unsigned
+      - name: Archive and verify engine inside app
         script: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cd upstream/app
-          bash ../tooling/ios/build.sh --release --no-codesign
-      - name: Package IPA
+          cd upstream
+          bash tooling/ios/check-archive.sh
+          test -s "$RUNNER_TEMP/DSH-Go-unsigned.ipa"
+          ls -lh "$RUNNER_TEMP/DSH-Go-unsigned.ipa"
+      - name: Verify IPA contains engine and package
         script: |
-          ls upstream/app/build/ios/iphoneos/
-          mkdir -p artifacts/Payload
-          cp -R upstream/app/build/ios/iphoneos/Runner.app artifacts/Payload/
-          cd artifacts && zip -qry DSH-Go-2.3.3-grace-unsigned.ipa Payload
-          ls -lh DSH-Go-2.3.3-grace-unsigned.ipa
+          mkdir -p artifacts
+          cp "$RUNNER_TEMP/DSH-Go-unsigned.ipa" artifacts/DSH-Go-2.3.3-grace-engine-unsigned.ipa
+          cd artifacts
+          for name in DshNodeHost DshFlock DshRequireBuiltin DshGuest DshGuestBridge; do
+            unzip -l DSH-Go-2.3.3-grace-engine-unsigned.ipa | grep -q "Frameworks/$name.framework/$name" || { echo "MISSING $name in IPA"; exit 1; }
+          done
+          size=$(stat -f%z DSH-Go-2.3.3-grace-engine-unsigned.ipa)
+          echo "IPA size: $size bytes"
+          test "$size" -gt 100000000 || { echo "IPA too small, engine missing"; exit 1; }
+          ls -lh
     artifacts:
       - artifacts/*.ipa
