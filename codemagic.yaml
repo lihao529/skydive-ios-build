@@ -48,6 +48,18 @@ workflows:
           test -f app/ios/Engine/.ready
           test -s app/ios/Engine/runtime.zip
           test -d app/ios/Engine/NodeMobile.xcframework
+      - name: Fetch preinstalled WorkBuddy plugin (iOS bridge fix)
+        script: |
+          cd upstream
+          mkdir -p app/ios/Engine/workbuddy-optimize
+          cd app/ios/Engine/workbuddy-optimize
+          for i in 1 2 3; do npm pack dsh-go-workbuddy-optimize@1.9.26 && break || sleep 15; done
+          tar xzf dsh-go-workbuddy-optimize-1.9.26.tgz --strip-components=1
+          rm dsh-go-workbuddy-optimize-1.9.26.tgz
+          cp "$CM_BUILD_DIR/workbuddy-optimize/index.js" lib/index.js
+          cp "$CM_BUILD_DIR/workbuddy-optimize/bridge.mjs" bridge/bridge.mjs
+          grep -q '"name": "dsh-go-workbuddy-optimize"' package.json
+          ls lib/index.js bridge/bridge.mjs
       - name: Install iSH build tools
         script: |
           brew install llvm lld
@@ -86,6 +98,8 @@ workflows:
           for name in DshNodeHost DshFlock DshRequireBuiltin DshGuest DshGuestBridge; do
             unzip -l DSH-Go-2.3.3-grace-engine-unsigned.ipa | grep -q "Frameworks/$name.framework/$name" || { echo "MISSING $name in IPA"; exit 1; }
           done
+          unzip -l DSH-Go-2.3.3-grace-engine-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-go-workbuddy-optimize/lib/index.js" || { echo "MISSING preinstalled plugin in IPA"; exit 1; }
+          unzip -l DSH-Go-2.3.3-grace-engine-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-go-workbuddy-optimize/bridge/bridge.mjs" || { echo "MISSING plugin bridge in IPA"; exit 1; }
           size=$(stat -f%z DSH-Go-2.3.3-grace-engine-unsigned.ipa)
           echo "IPA size: $size bytes"
           test "$size" -gt 100000000 || { echo "IPA too small, engine missing"; exit 1; }
