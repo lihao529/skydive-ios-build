@@ -1,5 +1,5 @@
 diff --git a/app/ios/Runner/EngineChannel.swift b/app/ios/Runner/EngineChannel.swift
-index 03d8504..972d03b 100644
+index 03d8504..320d52f 100644
 --- a/app/ios/Runner/EngineChannel.swift
 +++ b/app/ios/Runner/EngineChannel.swift
 @@ -301,12 +301,15 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
@@ -181,37 +181,96 @@ index 03d8504..972d03b 100644
    private var lastStart: (env: [String: String], visualReplies: Bool)?
    private var initialized = false
  
-@@ -720,6 +765,29 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -720,6 +765,88 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
      try? target.setResourceValues(values)
    }
  
 +
-+  // Seed preinstalled plugins into the web profile once.
-+  // Existing installs (user-managed) are left untouched. The engine claims
-+  // seeded directories into the plugin store layout on first start and
-+  // leaves a marker; the marker also stops reseeding after an uninstall.
++  // Seed preinstalled plugins into the web profile once, directly in the
++  // plugin store layout. iOS specialization strips the local-web preload,
++  // so claimPreinstalled in local-web.mjs never runs here; do it natively.
 +  private func seedPreinstalledPlugins() {
 +    let fm = FileManager.default
-+    for name in ["dsh-go-workbuddy-optimize", "dsh-purge"] {
-+      let marker = dshHome.appendingPathComponent("profiles/web/.preinstalled-seeded-\(name)")
++    let profile = dshHome.appendingPathComponent("profiles/web", isDirectory: true)
++    let store = profile.appendingPathComponent(".plugin-manager/ohos", isDirectory: true)
++    let activeURL = store.appendingPathComponent("active.json")
++    var packages: [String: String] = [:]
++    if let data = try? Data(contentsOf: activeURL),
++       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
++       let pkgs = obj["packages"] as? [String: String] { packages = pkgs }
++    var activeChanged = false
++    for (name, version) in [("dsh-go-workbuddy-optimize", "1.9.26"), ("dsh-purge", "1.1.85")] {
++      let marker = profile.appendingPathComponent(".preinstalled-seeded-\(name)")
++      if packages[name] != nil {
++        if !fm.fileExists(atPath: marker.path) { try? fm.createDirectory(at: profile, withIntermediateDirectories: true); fm.createFile(atPath: marker.path, contents: Data()) }
++        continue
++      }
 +      guard !fm.fileExists(atPath: marker.path) else { continue }
-+      guard let bundled = Bundle.main.url(forResource: name, withExtension: nil, subdirectory: "dsh-runtime/plugins") else { continue }
-+      let dest = dshHome.appendingPathComponent("profiles/web/node_modules/\(name)", isDirectory: true)
-+      guard !fm.fileExists(atPath: dest.path) else { continue }
 +      do {
++        let generation = "generation-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
++        let target = "\(generation)/package-0/node_modules/\(name)"
++        let dest = store.appendingPathComponent("generations/\(target)", isDirectory: true)
 +        try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-+        try fm.copyItem(at: bundled, to: dest)
-+        _ = appendLog("[dsh-app] preinstalled \(name) seeded", stream: "system")
++        let seeded = profile.appendingPathComponent("node_modules/\(name)", isDirectory: true)
++        if fm.fileExists(atPath: seeded.path) {
++          try fm.moveItem(at: seeded, to: dest)
++        } else if let bundled = Bundle.main.url(forResource: name, withExtension: nil, subdirectory: "dsh-runtime/plugins") {
++          try fm.copyItem(at: bundled, to: dest)
++        } else { continue }
++        packages[name] = target; activeChanged = true
++        fm.createFile(atPath: marker.path, contents: Data())
++        _ = appendLog("[dsh-app] preinstalled \(name) claimed into plugin store", stream: "system")
++        _ = version
 +      } catch {
 +        _ = appendLog("[dsh-app] preinstalled \(name) seed failed: \(error.localizedDescription)", stream: "system")
 +      }
++    }
++    if activeChanged {
++      do {
++        try fm.createDirectory(at: store, withIntermediateDirectories: true)
++        let data = try JSONSerialization.data(withJSONObject: ["schema": 1, "packages": packages])
++        try data.write(to: activeURL, options: .atomic)
++      } catch { _ = appendLog("[dsh-app] active.json write failed: \(error.localizedDescription)", stream: "system") }
++    }
++    // Enable in profile package.json bundles/dependencies.
++    let pkgURL = profile.appendingPathComponent("package.json")
++    if let data = try? Data(contentsOf: pkgURL),
++       var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
++      var dsh = obj["dsh"] as? [String: Any] ?? [:]
++      var prof = dsh["profile"] as? [String: Any] ?? [:]
++      var bundles = prof["bundles"] as? [String] ?? []
++      var deps = obj["dependencies"] as? [String: String] ?? [:]
++      var changed = false
++      for (name, version) in [("dsh-go-workbuddy-optimize", "1.9.26"), ("dsh-purge", "1.1.85")] where packages[name] != nil {
++        if !bundles.contains(name) { bundles.append(name); changed = true }
++        if deps[name] == nil { deps[name] = version; changed = true }
++      }
++      if changed {
++        prof["bundles"] = bundles; dsh["profile"] = prof; obj["dsh"] = dsh; obj["dependencies"] = deps
++        if let out = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) {
++          try? out.write(to: pkgURL, options: .atomic)
++        }
++      }
++    }
++    // dsh-purge auto-apply first start.
++    let purgeMarker = profile.appendingPathComponent(".dsh-purge-autoapply-seeded")
++    if packages["dsh-purge"] != nil && !fm.fileExists(atPath: purgeMarker.path) {
++      let patchURL = profile.appendingPathComponent("cordis.patch.yml")
++      let before = (try? String(contentsOf: patchURL, encoding: .utf8)) ?? "[]\n"
++      if !before.contains("dsh-purge") {
++        let trimmed = before.trimmingCharacters(in: .whitespacesAndNewlines)
++        let entry = "- id: dsh-purge\n  config:\n    autoApplyOnStart: true\n"
++        let after = (trimmed == "[]" || trimmed.isEmpty) ? entry : before + entry
++        try? after.write(to: patchURL, atomically: true, encoding: .utf8)
++      }
++      fm.createFile(atPath: purgeMarker.path, contents: Data())
 +    }
 +  }
 +
    // MARK: Paths
  
    private var home: URL { guestRoot.appendingPathComponent("root", isDirectory: true) }
-@@ -932,7 +1000,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -932,7 +1059,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
      let exitedMessage: String? =
        !exitedUnasked ? nil
        : state["exitCode"] as? Int == 70 ? "本机引擎内存用完了，已经停下，可以重新启动。" : "本机引擎已退出，可以重新启动。"
@@ -220,7 +279,7 @@ index 03d8504..972d03b 100644
      let shownError: String? = lastError ?? setupError ?? errorMessage ?? exitedMessage ?? lifecycleMessage
      let liveUrl: String? = active ? baseUrl : nil
      let liveToken: String? = active ? token : nil
-@@ -978,7 +1046,24 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -978,7 +1105,24 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
  
    private func lifecycleChanged() {
      let error = lifecycle.failure
@@ -246,7 +305,7 @@ index 03d8504..972d03b 100644
      lastLifecycleError = error
      emitStatus()
      if error == nil, let acknowledged = lifecycle.status()["acknowledgedRevision"] as? Int {
-@@ -1138,6 +1223,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1138,6 +1282,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
      if let mode, mode != "normal" {
        throw EngineFailure("ios_unsupported", "iOS 宿主没有安全模式。")
      }
@@ -255,7 +314,7 @@ index 03d8504..972d03b 100644
      let environment = try validated(env)
      let phase = native?.currentState()["phase"] as? String ?? "idle"
      if phase == "starting" || phase == "running" || pending == "start" { return }
-@@ -1173,6 +1260,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1173,6 +1319,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
          try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
        }
        try writeInstructions(visualReplies: visualReplies)
@@ -263,7 +322,7 @@ index 03d8504..972d03b 100644
        let migrated = ProfilePatchMigration.migrate(dshHome: dshHome)
        if !migrated.isEmpty {
          _ = appendLog("[dsh-app] migrated deprecated DSH 0.3 config key(s): " + migrated.joined(separator: ", "), stream: "system")
-@@ -1268,11 +1356,19 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1268,11 +1415,19 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
      emitStatus()
    }
  
@@ -285,7 +344,7 @@ index 03d8504..972d03b 100644
      retirePhone()
      lifecycle.runtime(baseUrl: nil, token: nil)
      skills.stop(runtimeGeneration: runtimeGeneration)
-@@ -1353,8 +1449,10 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1353,8 +1508,10 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
        lastErrorCode = errorCode
        emitStatus()
      }
