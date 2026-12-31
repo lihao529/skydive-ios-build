@@ -1,5 +1,5 @@
 diff --git a/app/ios/Runner/EngineChannel.swift b/app/ios/Runner/EngineChannel.swift
-index 03d8504..03ab47c 100644
+index 03d8504..204b877 100644
 --- a/app/ios/Runner/EngineChannel.swift
 +++ b/app/ios/Runner/EngineChannel.swift
 @@ -301,12 +301,15 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
@@ -181,31 +181,34 @@ index 03d8504..03ab47c 100644
    private var lastStart: (env: [String: String], visualReplies: Bool)?
    private var initialized = false
  
-@@ -720,6 +765,23 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -720,6 +765,26 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
      try? target.setResourceValues(values)
    }
  
 +
-+  // Seed the preinstalled WorkBuddy plugin into the web profile once.
-+  // Existing installs (user-managed) are left untouched.
++  // Seed preinstalled plugins into the web profile once.
++  // Existing installs (user-managed) are left untouched. Seeding only
++  // installs/enables; dsh-purge patches still need manual Apply.
 +  private func seedPreinstalledPlugins() {
 +    let fm = FileManager.default
-+    guard let bundled = Bundle.main.url(forResource: "dsh-go-workbuddy-optimize", withExtension: nil, subdirectory: "dsh-runtime/plugins") else { return }
-+    let dest = dshHome.appendingPathComponent("profiles/web/node_modules/dsh-go-workbuddy-optimize", isDirectory: true)
-+    guard !fm.fileExists(atPath: dest.path) else { return }
-+    do {
-+      try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-+      try fm.copyItem(at: bundled, to: dest)
-+      _ = appendLog("[dsh-app] preinstalled dsh-go-workbuddy-optimize seeded", stream: "system")
-+    } catch {
-+      _ = appendLog("[dsh-app] preinstalled plugin seed failed: \(error.localizedDescription)", stream: "system")
++    for name in ["dsh-go-workbuddy-optimize", "dsh-purge"] {
++      guard let bundled = Bundle.main.url(forResource: name, withExtension: nil, subdirectory: "dsh-runtime/plugins") else { continue }
++      let dest = dshHome.appendingPathComponent("profiles/web/node_modules/\(name)", isDirectory: true)
++      guard !fm.fileExists(atPath: dest.path) else { continue }
++      do {
++        try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
++        try fm.copyItem(at: bundled, to: dest)
++        _ = appendLog("[dsh-app] preinstalled \(name) seeded", stream: "system")
++      } catch {
++        _ = appendLog("[dsh-app] preinstalled \(name) seed failed: \(error.localizedDescription)", stream: "system")
++      }
 +    }
 +  }
 +
    // MARK: Paths
  
    private var home: URL { guestRoot.appendingPathComponent("root", isDirectory: true) }
-@@ -932,7 +994,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -932,7 +997,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
      let exitedMessage: String? =
        !exitedUnasked ? nil
        : state["exitCode"] as? Int == 70 ? "本机引擎内存用完了，已经停下，可以重新启动。" : "本机引擎已退出，可以重新启动。"
@@ -214,7 +217,7 @@ index 03d8504..03ab47c 100644
      let shownError: String? = lastError ?? setupError ?? errorMessage ?? exitedMessage ?? lifecycleMessage
      let liveUrl: String? = active ? baseUrl : nil
      let liveToken: String? = active ? token : nil
-@@ -978,7 +1040,24 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -978,7 +1043,24 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
  
    private func lifecycleChanged() {
      let error = lifecycle.failure
@@ -240,7 +243,7 @@ index 03d8504..03ab47c 100644
      lastLifecycleError = error
      emitStatus()
      if error == nil, let acknowledged = lifecycle.status()["acknowledgedRevision"] as? Int {
-@@ -1138,6 +1217,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1138,6 +1220,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
      if let mode, mode != "normal" {
        throw EngineFailure("ios_unsupported", "iOS 宿主没有安全模式。")
      }
@@ -249,7 +252,7 @@ index 03d8504..03ab47c 100644
      let environment = try validated(env)
      let phase = native?.currentState()["phase"] as? String ?? "idle"
      if phase == "starting" || phase == "running" || pending == "start" { return }
-@@ -1173,6 +1254,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1173,6 +1257,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
          try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
        }
        try writeInstructions(visualReplies: visualReplies)
@@ -257,7 +260,7 @@ index 03d8504..03ab47c 100644
        let migrated = ProfilePatchMigration.migrate(dshHome: dshHome)
        if !migrated.isEmpty {
          _ = appendLog("[dsh-app] migrated deprecated DSH 0.3 config key(s): " + migrated.joined(separator: ", "), stream: "system")
-@@ -1268,11 +1350,19 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1268,11 +1353,19 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
      emitStatus()
    }
  
@@ -279,7 +282,7 @@ index 03d8504..03ab47c 100644
      retirePhone()
      lifecycle.runtime(baseUrl: nil, token: nil)
      skills.stop(runtimeGeneration: runtimeGeneration)
-@@ -1353,8 +1443,10 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1353,8 +1446,10 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
        lastErrorCode = errorCode
        emitStatus()
      }
@@ -292,18 +295,27 @@ index 03d8504..03ab47c 100644
          try begin(next.env, visualReplies: next.visualReplies)
        } catch {
 diff --git a/runtime/boot/local-web.mjs b/runtime/boot/local-web.mjs
-index 2b427c6..481a2c0 100644
+index 2b427c6..021da64 100644
 --- a/runtime/boot/local-web.mjs
 +++ b/runtime/boot/local-web.mjs
+@@ -2,7 +2,7 @@
+ // Keep this outside the optional boot cache: a failed profile write must fail startup.
+ import './boot-cache.mjs';
+ import { existsSync } from 'node:fs';
+-import { mkdir, readFile, stat } from 'node:fs/promises';
++import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+ import { dirname, join } from 'node:path';
+ 
+ const [{ initProfile, readProfileManifest, resolveProfileDir }, { PROFILE_TEMPLATES }, { withFileLock, writeFileAtomic }, { isMap, isSeq, parseDocument }] =
 @@ -72,6 +72,7 @@ if (name !== 'web') {
  const dir = resolveProfileDir(name);
  const filename = join(dir, 'package.json');
  const bundle = '@deepseek-ai/dsh-client-ui-exec-host';
-+const preinstalled = [{ name: 'dsh-go-workbuddy-optimize', version: '1.9.26' }];
++const preinstalled = [{ name: 'dsh-go-workbuddy-optimize', version: '1.9.26' }, { name: 'dsh-purge', version: '1.1.85' }];
  await mkdir(dir, { recursive: true });
  await withFileLock(filename, async () => {
    if (!existsSync(filename)) initProfile(dir, PROFILE_TEMPLATES.web.bundles);
-@@ -84,8 +85,17 @@ await withFileLock(filename, async () => {
+@@ -84,12 +85,50 @@ await withFileLock(filename, async () => {
    }
    const bundles = profile.bundles ?? [];
    if (!Array.isArray(bundles)) throw new Error('dsh-app: web profile bundles must be an array');
@@ -323,20 +335,57 @@ index 2b427c6..481a2c0 100644
    const mode = (await stat(filename)).mode & 0o777;
    await writeFileAtomic(filename, JSON.stringify(next, null, 2) + '\n', { mode });
  });
++// First start only: enable dsh-purge autoApplyOnStart so its patches apply
++// without a manual tap. Marker file makes this one-time; later user changes
++// to the setting are respected. Failure never blocks engine startup.
++async function seedPurgeAutoApply(profileDir) {
++  const marker = join(profileDir, '.dsh-purge-autoapply-seeded');
++  if (existsSync(marker)) return;
++  const patchPath = join(profileDir, 'cordis.patch.yml');
++  try {
++    const before = existsSync(patchPath) ? await readFile(patchPath, 'utf8') : '[]\n';
++    const document = parseDocument(before, { customTags: [JS_TAG] });
++    if (document.errors.length > 0 || !isSeq(document.contents)) throw new Error('cordis.patch.yml is not a sequence');
++    let entry = document.contents.items.find((item) => isMap(item) && !item.has('insert') && item.get('id') === 'dsh-purge');
++    if (!entry) {
++      entry = document.createNode({ id: 'dsh-purge', config: { autoApplyOnStart: true } });
++      document.contents.add(entry);
++    } else {
++      let config = entry.get('config', true);
++      if (!isMap(config)) { config = document.createNode({}); entry.set('config', config); }
++      config.set('autoApplyOnStart', true);
++    }
++    const mode = existsSync(patchPath) ? (await stat(patchPath)).mode & 0o777 : 0o644;
++    await writeFileAtomic(patchPath, String(document), { mode });
++    await writeFile(marker, new Date().toISOString() + '\n');
++    console.log('[dsh-app] dsh-purge autoApplyOnStart seeded (first start)');
++  } catch (error) {
++    console.warn('[dsh-app] dsh-purge auto-apply seed failed:', String(error?.message ?? error));
++  }
++}
+ if (name === 'web') {
++  await seedPurgeAutoApply(dir);
+   const homePatch = join(dirname(dirname(dir)), 'cordis.patch.yml');
+   if (existsSync(homePatch)) {
+     await withFileLock(homePatch, () => migratePatchFile(homePatch));
 diff --git a/tooling/ios/embed-engine.sh b/tooling/ios/embed-engine.sh
-index cf3ae5a..3b72457 100755
+index cf3ae5a..745f057 100755
 --- a/tooling/ios/embed-engine.sh
 +++ b/tooling/ios/embed-engine.sh
-@@ -70,6 +70,13 @@ cp -R "$BUILT/DshNodeHost.framework" "$FRAMEWORKS/"
+@@ -70,6 +70,17 @@ cp -R "$BUILT/DshNodeHost.framework" "$FRAMEWORKS/"
  cp -R "$BUILT/DshFlock.framework" "$BUILT/DshRequireBuiltin.framework" "$FRAMEWORKS/"
  cp -R "$GUEST_BUILT/DshGuest.framework" "$GUEST_BUILT/DshGuestBridge.framework" "$FRAMEWORKS/"
  cp "$ENGINE/runtime.zip" "$RESOURCES/dsh-runtime/runtime.zip"
-+# Preinstalled plugin (WorkBuddy optimize, iOS in-process bridge build):
++# Preinstalled plugins (WorkBuddy optimize iOS bridge build, dsh-purge):
 +# seeded into the web profile on engine start by EngineChannel.
++mkdir -p "$RESOURCES/dsh-runtime/plugins"
 +if [ -d "$ENGINE/workbuddy-optimize" ]; then
-+  mkdir -p "$RESOURCES/dsh-runtime/plugins"
 +  rm -rf "$RESOURCES/dsh-runtime/plugins/dsh-go-workbuddy-optimize"
 +  cp -R "$ENGINE/workbuddy-optimize" "$RESOURCES/dsh-runtime/plugins/dsh-go-workbuddy-optimize"
++fi
++if [ -d "$ENGINE/dsh-purge" ]; then
++  rm -rf "$RESOURCES/dsh-runtime/plugins/dsh-purge"
++  cp -R "$ENGINE/dsh-purge" "$RESOURCES/dsh-runtime/plugins/dsh-purge"
 +fi
  # The phone tools' backend is iOS's own, so it isn't in the archive runtime/ohos composes.
  mkdir -p "$RESOURCES/dsh-runtime/phone"

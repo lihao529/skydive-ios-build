@@ -60,6 +60,17 @@ workflows:
           cp "$CM_BUILD_DIR/workbuddy-optimize/bridge.mjs" bridge/bridge.mjs
           grep -q '"name": "dsh-go-workbuddy-optimize"' package.json
           ls lib/index.js bridge/bridge.mjs
+      - name: Fetch preinstalled dsh-purge plugin
+        script: |
+          cd upstream
+          mkdir -p app/ios/Engine/dsh-purge
+          cd app/ios/Engine/dsh-purge
+          for i in 1 2 3; do curl -fsSL -o dsh-purge.tgz https://github.com/ZXEB/dsh-purge/releases/download/v1.1.85/dsh-purge-1.1.85.tgz && break || sleep 15; done
+          tar xzf dsh-purge.tgz --strip-components=1
+          rm dsh-purge.tgz
+          grep -q '"name": "dsh-purge"' package.json
+          grep -q '"version": "1.1.85"' package.json
+          ls lib/index.js bin/dsh-purge.js
       - name: Install iSH build tools
         script: |
           brew install llvm lld
@@ -100,6 +111,8 @@ workflows:
           done
           unzip -l DSH-Go-2.3.3-grace-engine-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-go-workbuddy-optimize/lib/index.js" || { echo "MISSING preinstalled plugin in IPA"; exit 1; }
           unzip -l DSH-Go-2.3.3-grace-engine-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-go-workbuddy-optimize/bridge/bridge.mjs" || { echo "MISSING plugin bridge in IPA"; exit 1; }
+          unzip -l DSH-Go-2.3.3-grace-engine-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-purge/lib/index.js" || { echo "MISSING dsh-purge in IPA"; exit 1; }
+          unzip -l DSH-Go-2.3.3-grace-engine-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-purge/package.json" || { echo "MISSING dsh-purge package.json in IPA"; exit 1; }
           size=$(stat -f%z DSH-Go-2.3.3-grace-engine-unsigned.ipa)
           echo "IPA size: $size bytes"
           test "$size" -gt 100000000 || { echo "IPA too small, engine missing"; exit 1; }
