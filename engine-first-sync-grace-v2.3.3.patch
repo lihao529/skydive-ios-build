@@ -1,5 +1,5 @@
 diff --git a/app/ios/Runner/EngineChannel.swift b/app/ios/Runner/EngineChannel.swift
-index 03d8504..320d52f 100644
+index 03d8504..f70aeec 100644
 --- a/app/ios/Runner/EngineChannel.swift
 +++ b/app/ios/Runner/EngineChannel.swift
 @@ -301,12 +301,15 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
@@ -181,10 +181,67 @@ index 03d8504..320d52f 100644
    private var lastStart: (env: [String: String], visualReplies: Bool)?
    private var initialized = false
  
-@@ -720,6 +765,88 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -720,6 +765,162 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
      try? target.setResourceValues(values)
    }
  
++
++  // The plugin resolver (runtime/ohos/plugins/resolution.mjs) requires a
++  // lock.json dependency graph in every generation directory; without it
++  // import fails with ENOENT on lock.json. Mirror installer.mjs: schema 1,
++  // root "name@version", one node whose directory is
++  // package-0/node_modules/<name>. These plugins have no registry
++  // dependencies (bare imports are host packages), so peers/dependencies
++  // stay empty, matching what the installer would write for them.
++  private func writePreinstalledLock(generationRoot: URL, dest: URL, name: String, version: String) {
++    let fm = FileManager.default
++    var manifest: [String: Any] = ["name": name, "version": version]
++    if let data = try? Data(contentsOf: dest.appendingPathComponent("package.json")),
++       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
++      manifest = obj
++    }
++    let node: [String: Any] = [
++      "id": "\(name)@\(version)", "name": name, "version": version,
++      "resolved": "", "integrity": "", "manifest": manifest,
++      "dependencies": [String: Any](), "peers": [String: Any](),
++      "omitted": [String: Any](),
++      "directory": "package-0/node_modules/\(name)",
++    ]
++    let graph: [String: Any] = ["schema": 1, "root": "\(name)@\(version)", "nodes": [node]]
++    do {
++      try fm.createDirectory(at: generationRoot, withIntermediateDirectories: true)
++      let data = try JSONSerialization.data(withJSONObject: graph, options: [.prettyPrinted, .sortedKeys])
++      try data.write(to: generationRoot.appendingPathComponent("lock.json"), options: .atomic)
++    } catch {
++      _ = appendLog("[dsh-app] preinstalled \(name) lock.json write failed: \(error.localizedDescription)", stream: "system")
++    }
++  }
++
++  // Restore files missing from an already-claimed generation (e.g. an
++  // agent overwrite attempt removed lib/index.js) from the app bundle.
++  // Only missing files are copied; existing files are never touched.
++  private func repairPreinstalledFiles(dest: URL, name: String, version: String) {
++    let fm = FileManager.default
++    // Only repair the exact preinstalled version; a market update to a
++    // newer version owns its generation and must not get old files back.
++    if let data = try? Data(contentsOf: dest.appendingPathComponent("package.json")),
++       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
++       let installed = obj["version"] as? String, installed != version { return }
++    guard let bundled = Bundle.main.url(forResource: name, withExtension: nil, subdirectory: "dsh-runtime/plugins"),
++          let walker = fm.enumerator(at: bundled, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
++    for case let item as URL in walker {
++      let relative = String(item.path.dropFirst(bundled.path.count + 1))
++      let target = dest.appendingPathComponent(relative)
++      let isDirectory = (try? item.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
++      if isDirectory {
++        try? fm.createDirectory(at: target, withIntermediateDirectories: true)
++      } else if !fm.fileExists(atPath: target.path) {
++        try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
++        try? fm.copyItem(at: item, to: target)
++        _ = appendLog("[dsh-app] preinstalled \(name) restored missing \(relative)", stream: "system")
++      }
++    }
++  }
 +
 +  // Seed preinstalled plugins into the web profile once, directly in the
 +  // plugin store layout. iOS specialization strips the local-web preload,
@@ -201,7 +258,21 @@ index 03d8504..320d52f 100644
 +    var activeChanged = false
 +    for (name, version) in [("dsh-go-workbuddy-optimize", "1.9.26"), ("dsh-purge", "1.1.85")] {
 +      let marker = profile.appendingPathComponent(".preinstalled-seeded-\(name)")
-+      if packages[name] != nil {
++      if let target = packages[name] {
++        // Already claimed: repair generations claimed by older builds
++        // that lacked lock.json or lost files, then leave them alone.
++        let generationName = target.split(separator: "/").first.map(String.init) ?? ""
++        let generationRoot = store.appendingPathComponent("generations/\(generationName)", isDirectory: true)
++        let dest = store.appendingPathComponent("generations/\(target)", isDirectory: true)
++        repairPreinstalledFiles(dest: dest, name: name, version: version)
++        let lockURL = generationRoot.appendingPathComponent("lock.json")
++        let lockValid = (try? Data(contentsOf: lockURL))
++          .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
++          .map { ($0["schema"] as? Int) == 1 && ($0["nodes"] as? [Any])?.isEmpty == false } ?? false
++        if !lockValid {
++          writePreinstalledLock(generationRoot: generationRoot, dest: dest, name: name, version: version)
++          _ = appendLog("[dsh-app] preinstalled \(name) lock.json repaired", stream: "system")
++        }
 +        if !fm.fileExists(atPath: marker.path) { try? fm.createDirectory(at: profile, withIntermediateDirectories: true); fm.createFile(atPath: marker.path, contents: Data()) }
 +        continue
 +      }
@@ -217,10 +288,13 @@ index 03d8504..320d52f 100644
 +        } else if let bundled = Bundle.main.url(forResource: name, withExtension: nil, subdirectory: "dsh-runtime/plugins") {
 +          try fm.copyItem(at: bundled, to: dest)
 +        } else { continue }
++        repairPreinstalledFiles(dest: dest, name: name, version: version)
++        writePreinstalledLock(
++          generationRoot: store.appendingPathComponent("generations/\(generation)", isDirectory: true),
++          dest: dest, name: name, version: version)
 +        packages[name] = target; activeChanged = true
 +        fm.createFile(atPath: marker.path, contents: Data())
 +        _ = appendLog("[dsh-app] preinstalled \(name) claimed into plugin store", stream: "system")
-+        _ = version
 +      } catch {
 +        _ = appendLog("[dsh-app] preinstalled \(name) seed failed: \(error.localizedDescription)", stream: "system")
 +      }
@@ -270,7 +344,7 @@ index 03d8504..320d52f 100644
    // MARK: Paths
  
    private var home: URL { guestRoot.appendingPathComponent("root", isDirectory: true) }
-@@ -932,7 +1059,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -932,7 +1133,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
      let exitedMessage: String? =
        !exitedUnasked ? nil
        : state["exitCode"] as? Int == 70 ? "本机引擎内存用完了，已经停下，可以重新启动。" : "本机引擎已退出，可以重新启动。"
@@ -279,7 +353,7 @@ index 03d8504..320d52f 100644
      let shownError: String? = lastError ?? setupError ?? errorMessage ?? exitedMessage ?? lifecycleMessage
      let liveUrl: String? = active ? baseUrl : nil
      let liveToken: String? = active ? token : nil
-@@ -978,7 +1105,24 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -978,7 +1179,24 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
  
    private func lifecycleChanged() {
      let error = lifecycle.failure
@@ -305,7 +379,7 @@ index 03d8504..320d52f 100644
      lastLifecycleError = error
      emitStatus()
      if error == nil, let acknowledged = lifecycle.status()["acknowledgedRevision"] as? Int {
-@@ -1138,6 +1282,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1138,6 +1356,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
      if let mode, mode != "normal" {
        throw EngineFailure("ios_unsupported", "iOS 宿主没有安全模式。")
      }
@@ -314,7 +388,7 @@ index 03d8504..320d52f 100644
      let environment = try validated(env)
      let phase = native?.currentState()["phase"] as? String ?? "idle"
      if phase == "starting" || phase == "running" || pending == "start" { return }
-@@ -1173,6 +1319,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1173,6 +1393,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
          try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
        }
        try writeInstructions(visualReplies: visualReplies)
@@ -322,7 +396,7 @@ index 03d8504..320d52f 100644
        let migrated = ProfilePatchMigration.migrate(dshHome: dshHome)
        if !migrated.isEmpty {
          _ = appendLog("[dsh-app] migrated deprecated DSH 0.3 config key(s): " + migrated.joined(separator: ", "), stream: "system")
-@@ -1268,11 +1415,19 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1268,11 +1489,19 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
      emitStatus()
    }
  
@@ -344,7 +418,7 @@ index 03d8504..320d52f 100644
      retirePhone()
      lifecycle.runtime(baseUrl: nil, token: nil)
      skills.stop(runtimeGeneration: runtimeGeneration)
-@@ -1353,8 +1508,10 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1353,8 +1582,10 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
        lastErrorCode = errorCode
        emitStatus()
      }

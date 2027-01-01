@@ -113,6 +113,7 @@ workflows:
           unzip -l DSH-Go-2.3.3-grace-engine-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-go-workbuddy-optimize/bridge/bridge.mjs" || { echo "MISSING plugin bridge in IPA"; exit 1; }
           unzip -l DSH-Go-2.3.3-grace-engine-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-purge/lib/index.js" || { echo "MISSING dsh-purge in IPA"; exit 1; }
           unzip -l DSH-Go-2.3.3-grace-engine-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-purge/package.json" || { echo "MISSING dsh-purge package.json in IPA"; exit 1; }
+          unzip -p DSH-Go-2.3.3-grace-engine-unsigned.ipa "Payload/Runner.app/Runner" | strings | grep -q "lock.json repaired" || { echo "MISSING lock.json repair in Runner binary"; exit 1; }
           size=$(stat -f%z DSH-Go-2.3.3-grace-engine-unsigned.ipa)
           echo "IPA size: $size bytes"
           test "$size" -gt 100000000 || { echo "IPA too small, engine missing"; exit 1; }
