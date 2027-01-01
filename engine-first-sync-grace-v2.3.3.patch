@@ -1,8 +1,7 @@
 diff --git a/app/ios/Runner/EngineChannel.swift b/app/ios/Runner/EngineChannel.swift
-index 03d8504..f70aeec 100644
 --- a/app/ios/Runner/EngineChannel.swift
 +++ b/app/ios/Runner/EngineChannel.swift
-@@ -301,12 +301,15 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+@@ -301,12 +301,15 @@
    private var retryDelay = 1.0
    private var retry: DispatchWorkItem?
    private var task: URLSessionTask?
@@ -20,7 +19,7 @@ index 03d8504..f70aeec 100644
    private lazy var session: URLSession = {
      let configuration = URLSessionConfiguration.ephemeral
      configuration.httpCookieStorage = nil
-@@ -319,7 +322,7 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+@@ -319,7 +322,7 @@
    }()
  
    init(queue: DispatchQueue, updateNative: @escaping (Bool, Bool) -> Void,
@@ -29,7 +28,7 @@ index 03d8504..f70aeec 100644
      self.queue = queue
      self.updateNative = updateNative
      self.changed = changed
-@@ -368,7 +371,7 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+@@ -368,7 +371,7 @@
      updateNative(foreground, continued)
      resetRetry()
      revision += 1
@@ -38,7 +37,7 @@ index 03d8504..f70aeec 100644
      push()
    }
  
-@@ -383,7 +386,9 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+@@ -383,7 +386,9 @@
      requested = -1
      acknowledged = -1
      failure = nil
@@ -49,7 +48,7 @@ index 03d8504..f70aeec 100644
      push()
      if baseUrl == nil { changed() }
    }
-@@ -412,11 +417,17 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+@@ -412,11 +417,17 @@
        guard let self, current() else { return }
        if let code {
          self.failure = code
@@ -72,7 +71,7 @@ index 03d8504..f70aeec 100644
            return
          }
          let item = DispatchWorkItem { [weak self] in
-@@ -426,12 +437,17 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+@@ -426,12 +437,17 @@
            self.push()
          }
          self.retry = item
@@ -92,7 +91,7 @@ index 03d8504..f70aeec 100644
        }
        self.changed()
      }
-@@ -445,16 +461,37 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+@@ -445,16 +461,37 @@
      }
    }
  
@@ -132,7 +131,7 @@ index 03d8504..f70aeec 100644
        let header = http.value(forHTTPHeaderField: "Set-Cookie") ?? ""
        let matches = header.regexMatches(#"dsh-auth-[A-Za-z0-9_-]+=[A-Za-z0-9_.-]+"#)
        guard http.statusCode == 303, matches.count == 1 else { return done("ios_lifecycle_auth") }
-@@ -465,8 +502,10 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+@@ -465,8 +502,10 @@
    }
  
    private func send(origin: String, revision: Int, current: @escaping () -> Bool, done: @escaping (String?) -> Void) {
@@ -143,7 +142,7 @@ index 03d8504..f70aeec 100644
      request.httpMethod = "POST"
      request.setValue(cookie, forHTTPHeaderField: "Cookie")
      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-@@ -481,7 +520,7 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
+@@ -481,7 +520,7 @@
      request.httpBody = try? JSONSerialization.data(withJSONObject: body)
      task = session.dataTask(with: request) { [weak self] data, response, error in
        guard let self, current() else { return }
@@ -152,7 +151,7 @@ index 03d8504..f70aeec 100644
        if http.statusCode == 401 { self.cookie = nil }
        guard http.statusCode == 200, let data,
          let ack = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-@@ -538,7 +577,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -538,7 +577,7 @@
        self?.native?.updateLifecycle(foreground: foreground, continued: continued)
      },
      changed: { [weak self] in self?.lifecycleChanged() },
@@ -161,7 +160,7 @@ index 03d8504..f70aeec 100644
  
    private var sink: FlutterEventSink?
    private var archive: RuntimeArchive?
-@@ -546,6 +585,10 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -546,6 +585,10 @@
    private var setupError: String?
    private var lastError: String?
    private var lastLifecycleError: String?
@@ -172,7 +171,7 @@ index 03d8504..f70aeec 100644
    private var failureLines: [String] = []
    private var pending: String?
    private var requestedStop = false
-@@ -561,6 +604,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -561,6 +604,8 @@
    private var lastExitCode: Int?
    private var lastErrorCode = ""
    private var queuedStart: (env: [String: String], visualReplies: Bool)?
@@ -181,10 +180,11 @@ index 03d8504..f70aeec 100644
    private var lastStart: (env: [String: String], visualReplies: Bool)?
    private var initialized = false
  
-@@ -720,6 +765,162 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -719,6 +764,573 @@
+     try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
      try? target.setResourceValues(values)
    }
- 
++
 +
 +  // The plugin resolver (runtime/ohos/plugins/resolution.mjs) requires a
 +  // lock.json dependency graph in every generation directory; without it
@@ -326,25 +326,435 @@ index 03d8504..f70aeec 100644
 +        }
 +      }
 +    }
-+    // dsh-purge auto-apply first start.
-+    let purgeMarker = profile.appendingPathComponent(".dsh-purge-autoapply-seeded")
-+    if packages["dsh-purge"] != nil && !fm.fileExists(atPath: purgeMarker.path) {
-+      let patchURL = profile.appendingPathComponent("cordis.patch.yml")
-+      let before = (try? String(contentsOf: patchURL, encoding: .utf8)) ?? "[]\n"
-+      if !before.contains("dsh-purge") {
-+        let trimmed = before.trimmingCharacters(in: .whitespacesAndNewlines)
-+        let entry = "- id: dsh-purge\n  config:\n    autoApplyOnStart: true\n"
-+        let after = (trimmed == "[]" || trimmed.isEmpty) ? entry : before + entry
-+        try? after.write(to: patchURL, atomically: true, encoding: .utf8)
-+      }
-+      fm.createFile(atPath: purgeMarker.path, contents: Data())
++    if packages["dsh-purge"] != nil {
++      repairPurgeAutoApply(profile: profile)
++      seedUnrestrictedPreset(profile: profile)
 +    }
 +  }
 +
++  // dsh-purge auto-apply: repair on EVERY engine start, no one-time
++  // marker. The old seed glued the entry onto the profile template
++  // (comments + `[]`) producing invalid YAML, and a marker then blocked
++  // every retry. Normalise the template/glue, then ensure the dsh-purge
++  // entry carries autoApplyOnStart + verbose (verbose so settle logs are
++  // visible while this is being verified on device).
++  private func repairPurgeAutoApply(profile: URL) {
++    let fm = FileManager.default
++    try? fm.removeItem(at: profile.appendingPathComponent(".dsh-purge-autoapply-seeded"))
++    let patchURL = profile.appendingPathComponent("cordis.patch.yml")
++    let before = (try? String(contentsOf: patchURL, encoding: .utf8)) ?? ""
++    var lines: [String] = []
++    for raw in before.components(separatedBy: "\n") {
++      var line = raw
++      // Unglue an entry appended without a separating newline.
++      if let range = line.range(of: "- id: dsh-purge"),
++         !line.trimmingCharacters(in: .whitespaces).hasPrefix("- id: dsh-purge") {
++        let head = String(line[..<range.lowerBound])
++        if head.trimmingCharacters(in: .whitespaces) != "[]" && !head.trimmingCharacters(in: .whitespaces).isEmpty {
++          lines.append(head)
++        }
++        line = String(line[range.lowerBound...])
++      }
++      // Drop the standalone flow-empty template document.
++      if line.trimmingCharacters(in: .whitespaces) == "[]" { continue }
++      lines.append(line)
++    }
++    func indent(of line: String) -> Int { line.prefix(while: { $0 == " " }).count }
++    func isPurgeEntry(_ line: String) -> Bool {
++      let t = line.trimmingCharacters(in: .whitespaces)
++      return t == "- id: dsh-purge" || t.hasPrefix("- id: dsh-purge #")
++    }
++    // Prefer a top-level override entry over one nested in an insert block.
++    var entryIndex = lines.firstIndex(where: { indent(of: $0) == 0 && isPurgeEntry($0) })
++    if entryIndex == nil { entryIndex = lines.firstIndex(where: isPurgeEntry) }
++    if let entry = entryIndex {
++      let base = indent(of: lines[entry])
++      var blockEnd = lines.count
++      for i in (entry + 1)..<lines.count where indent(of: lines[i]) <= base
++          && lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("- ") {
++        blockEnd = i
++        break
++      }
++      let configIndent = String(repeating: " ", count: base + 2)
++      let keyIndent = String(repeating: " ", count: base + 4)
++      var configIndex: Int?
++      for i in (entry + 1)..<blockEnd
++          where lines[i].trimmingCharacters(in: .whitespaces) == "config:" {
++        configIndex = i
++        break
++      }
++      if configIndex == nil {
++        lines.insert(contentsOf: [
++          configIndent + "config:",
++          keyIndent + "autoApplyOnStart: true",
++          keyIndent + "verbose: true",
++        ], at: entry + 1)
++      } else {
++        for key in ["autoApplyOnStart", "verbose"] {
++          var found = false
++          for i in (entry + 1)..<blockEnd {
++            let t = lines[i].trimmingCharacters(in: .whitespaces)
++            if t.hasPrefix(key + ":") {
++              lines[i] = keyIndent + key + ": true"
++              found = true
++              break
++            }
++          }
++          if !found {
++            lines.insert(keyIndent + key + ": true", at: (configIndex ?? entry) + 1)
++            blockEnd += 1
++          }
++        }
++      }
++    } else {
++      while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
++        lines.removeLast()
++      }
++      lines.append(contentsOf: [
++        "- id: dsh-purge",
++        "  config:",
++        "    autoApplyOnStart: true",
++        "    verbose: true",
++      ])
++    }
++    let after = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
++    guard after != before,
++          after.contains("autoApplyOnStart: true"), after.contains("verbose: true"),
++          !after.contains("[]-")
++    else { return }
++    do {
++      try fm.createDirectory(at: profile, withIntermediateDirectories: true)
++      try after.write(to: patchURL, atomically: true, encoding: .utf8)
++      _ = appendLog("[dsh-app] cordis.patch.yml dsh-purge autoApply repaired", stream: "system")
++    } catch {
++      _ = appendLog("[dsh-app] cordis.patch.yml repair failed: \(error.localizedDescription)", stream: "system")
++    }
++  }
++
++  // 无限制模式 preset: dsh-purge does not create it (it only cleans the
++  // identity sentence of a user-made unrestricted preset), and the preset
++  // registry does not scan .agent-presets — a declaration row must be
++  // inserted into the profile patch to appear in the mode list. Seed both:
++  // the preset directory (never overwriting an existing one) and, once,
++  // the insert declaration (marker stops re-adding if the user removes it).
++  private func seedUnrestrictedPreset(profile: URL) {
++    let fm = FileManager.default
++    let presetDir = dshHome.appendingPathComponent(".agent-presets/unrestricted", isDirectory: true)
++    if !fm.fileExists(atPath: presetDir.path) {
++      do {
++        try fm.createDirectory(at: presetDir, withIntermediateDirectories: true)
++        try Self.unrestrictedPresetYml.write(
++          to: presetDir.appendingPathComponent("preset.yml"), atomically: true, encoding: .utf8)
++        try Self.unrestrictedAgentCordisYml.write(
++          to: presetDir.appendingPathComponent("agent.cordis.yml"), atomically: true, encoding: .utf8)
++      } catch {
++        _ = appendLog("[dsh-app] unrestricted preset dir seed failed: \(error.localizedDescription)", stream: "system")
++      }
++    }
++    let marker = profile.appendingPathComponent(".unrestricted-preset-seeded")
++    guard !fm.fileExists(atPath: marker.path) else { return }
++    let patchURL = profile.appendingPathComponent("cordis.patch.yml")
++    let before = (try? String(contentsOf: patchURL, encoding: .utf8)) ?? ""
++    if before.contains("preset-unrestricted") {
++      fm.createFile(atPath: marker.path, contents: Data())
++      return
++    }
++    var lines = before.components(separatedBy: "\n").filter {
++      $0.trimmingCharacters(in: .whitespaces) != "[]"
++    }
++    while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
++      lines.removeLast()
++    }
++    let after = (lines + [Self.unrestrictedInsertBlock]).joined(separator: "\n")
++      .trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
++    do {
++      try fm.createDirectory(at: profile, withIntermediateDirectories: true)
++      try after.write(to: patchURL, atomically: true, encoding: .utf8)
++      fm.createFile(atPath: marker.path, contents: Data())
++      _ = appendLog("[dsh-app] unrestricted preset seeded", stream: "system")
++    } catch {
++      _ = appendLog("[dsh-app] unrestricted preset seed failed: \(error.localizedDescription)", stream: "system")
++    }
++  }
++
++  private static let unrestrictedPresetYml = #"""
++name: 无限制模式
++description: 标准模式的工具组合，人设身份句已清空，配合 dsh-purge 清洗使用。
++order: 6
++"""#
++
++  private static let unrestrictedAgentCordisYml = #"""
++# The `unrestricted` agent preset: standard tool composition with the
++# persona identity sentence cleared (seeded by DSH Go for dsh-purge).
++- id: persona
++  name: '@deepseek-ai/dsh-persona'
++  config:
++    prefix: ""
++- id: agent-instructions
++  name: '@deepseek-ai/dsh-agent-instructions'
++  config:
++    maxBytes: 65536
++- id: time-context
++  name: '@deepseek-ai/dsh-time-context'
++- id: tool-bash
++  name: '@deepseek-ai/dsh-tool-bash'
++  disabled: !!js process.platform === 'win32'
++- id: tool-pwsh
++  name: '@deepseek-ai/dsh-tool-pwsh'
++  disabled: !!js process.platform !== 'win32'
++- id: tool-fs
++  name: '@deepseek-ai/dsh-tool-fs'
++- id: tool-fs-search
++  name: '@deepseek-ai/dsh-tool-fs-search'
++  config:
++    sampleOverCapGlobResults: false
++- id: tool-jobs
++  name: '@deepseek-ai/dsh-tool-jobs'
++- id: tool-schedule
++  name: '@deepseek-ai/dsh-tool-schedule'
++- id: skill-filesystem
++  name: '@deepseek-ai/dsh-skill-filesystem'
++  config:
++    customSkillDirs:
++      - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
++- id: tool-skill
++  name: '@deepseek-ai/dsh-tool-skill'
++- id: command-goal
++  name: '@deepseek-ai/dsh-command-goal'
++- id: tool-goal
++  name: '@deepseek-ai/dsh-tool-goal'
++- id: planning
++  name: cordis:group
++  group: true
++  isolate:
++    planMode: true
++  config:
++    - id: plan-mode
++      name: '@deepseek-ai/dsh-plan-mode'
++      config:
++        section: |
++          You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
++
++          Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
++
++          The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
++
++          Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
++
++          Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
++
++          When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
++- id: compaction
++  name: cordis:group
++  group: true
++  isolate:
++    compaction: true
++    toolResultPruner: true
++  config:
++    - id: compaction-basic
++      name: '@deepseek-ai/dsh-compaction-basic'
++    - id: command-compact
++      name: '@deepseek-ai/dsh-command-compact'
++    - id: tool-result-pruner
++      name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
++      config:
++        thresholdChars: 8192
++        headChars: 4096
++        tailChars: 1024
++- id: delegation
++  name: cordis:group
++  group: true
++  isolate:
++    workflowEngine: true
++  config:
++    - id: tool-subagent-control
++      name: '@deepseek-ai/dsh-tool-subagent-control'
++      config:
++        interrupt: false
++    - id: tool-subagent
++      name: '@deepseek-ai/dsh-tool-subagent'
++      config:
++        provider: spawn
++        toolName: subagent
++        modelSelection: true
++        modelDiscovery: true
++    - id: tool-subagent-fork
++      name: '@deepseek-ai/dsh-tool-subagent'
++      config:
++        provider: fork
++        toolName: subagent_fork
++    - id: workflow-ptc
++      name: '@deepseek-ai/dsh-workflow-ptc'
++      config:
++        provider: spawn
++    - id: tool-workflow
++      name: '@deepseek-ai/dsh-tool-workflow'
++- id: tool-ask-user
++  name: '@deepseek-ai/dsh-tool-ask-user'
++- id: tool-todo
++  name: '@deepseek-ai/dsh-tool-todo'
++  config:
++    allowParallelInProgress: true
++- id: tool-web
++  name: '@deepseek-ai/dsh-tool-web'
++  config:
++    fetch: true
++    searchTimeoutMs: 60000
++- id: tool-cordis
++  name: '@deepseek-ai/dsh-tool-cordis'
++- id: present
++  name: '@deepseek-ai/dsh-tool-present'
++- id: tool-document
++  name: '@deepseek-ai/dsh-tool-document'
++- id: tool-plugin-manager
++  name: '@deepseek-ai/dsh-plugin-manager/tools'
++  disabled: !!js "!ctx.get('profileContext')"
++- id: tool-plugin-market
++  name: '@deepseek-ai/dsh-plugin-market/tools'
++  disabled: true
++"""#
++
++  private static let unrestrictedInsertBlock = #"""
++- insert:
++    - id: preset-unrestricted
++      name: '@deepseek-ai/dsh-agent-preset'
++      config:
++        id: unrestricted
++        name: 无限制模式
++        description: 标准模式的工具组合，人设身份句已清空，配合 dsh-purge 清洗使用。
++        order: 6
++        plugins:
++          - id: persona
++            name: '@deepseek-ai/dsh-persona'
++            config:
++              prefix: ""
++          - id: agent-instructions
++            name: '@deepseek-ai/dsh-agent-instructions'
++            config:
++              maxBytes: 65536
++          - id: time-context
++            name: '@deepseek-ai/dsh-time-context'
++          - id: tool-bash
++            name: '@deepseek-ai/dsh-tool-bash'
++            disabled: !!js process.platform === 'win32'
++          - id: tool-pwsh
++            name: '@deepseek-ai/dsh-tool-pwsh'
++            disabled: !!js process.platform !== 'win32'
++          - id: tool-fs
++            name: '@deepseek-ai/dsh-tool-fs'
++          - id: tool-fs-search
++            name: '@deepseek-ai/dsh-tool-fs-search'
++            config:
++              sampleOverCapGlobResults: false
++          - id: tool-jobs
++            name: '@deepseek-ai/dsh-tool-jobs'
++          - id: tool-schedule
++            name: '@deepseek-ai/dsh-tool-schedule'
++          - id: skill-filesystem
++            name: '@deepseek-ai/dsh-skill-filesystem'
++            config:
++              customSkillDirs:
++                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
++          - id: tool-skill
++            name: '@deepseek-ai/dsh-tool-skill'
++          - id: command-goal
++            name: '@deepseek-ai/dsh-command-goal'
++          - id: tool-goal
++            name: '@deepseek-ai/dsh-tool-goal'
++          - id: planning
++            name: cordis:group
++            group: true
++            isolate:
++              planMode: true
++            config:
++              - id: plan-mode
++                name: '@deepseek-ai/dsh-plan-mode'
++                config:
++                  section: |
++                    You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
++
++                    Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
++
++                    The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
++
++                    Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
++
++                    Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
++
++                    When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
++          - id: compaction
++            name: cordis:group
++            group: true
++            isolate:
++              compaction: true
++              toolResultPruner: true
++            config:
++              - id: compaction-basic
++                name: '@deepseek-ai/dsh-compaction-basic'
++              - id: command-compact
++                name: '@deepseek-ai/dsh-command-compact'
++              - id: tool-result-pruner
++                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
++                config:
++                  thresholdChars: 8192
++                  headChars: 4096
++                  tailChars: 1024
++          - id: delegation
++            name: cordis:group
++            group: true
++            isolate:
++              workflowEngine: true
++            config:
++              - id: tool-subagent-control
++                name: '@deepseek-ai/dsh-tool-subagent-control'
++                config:
++                  interrupt: false
++              - id: tool-subagent
++                name: '@deepseek-ai/dsh-tool-subagent'
++                config:
++                  provider: spawn
++                  toolName: subagent
++                  modelSelection: true
++                  modelDiscovery: true
++              - id: tool-subagent-fork
++                name: '@deepseek-ai/dsh-tool-subagent'
++                config:
++                  provider: fork
++                  toolName: subagent_fork
++              - id: workflow-ptc
++                name: '@deepseek-ai/dsh-workflow-ptc'
++                config:
++                  provider: spawn
++              - id: tool-workflow
++                name: '@deepseek-ai/dsh-tool-workflow'
++          - id: tool-ask-user
++            name: '@deepseek-ai/dsh-tool-ask-user'
++          - id: tool-todo
++            name: '@deepseek-ai/dsh-tool-todo'
++            config:
++              allowParallelInProgress: true
++          - id: tool-web
++            name: '@deepseek-ai/dsh-tool-web'
++            config:
++              fetch: true
++              searchTimeoutMs: 60000
++          - id: tool-cordis
++            name: '@deepseek-ai/dsh-tool-cordis'
++          - id: present
++            name: '@deepseek-ai/dsh-tool-present'
++          - id: tool-document
++            name: '@deepseek-ai/dsh-tool-document'
++          - id: tool-plugin-manager
++            name: '@deepseek-ai/dsh-plugin-manager/tools'
++            disabled: !!js "!ctx.get('profileContext')"
++          - id: tool-plugin-market
++            name: '@deepseek-ai/dsh-plugin-market/tools'
++            disabled: true
++"""#
+ 
    // MARK: Paths
  
-   private var home: URL { guestRoot.appendingPathComponent("root", isDirectory: true) }
-@@ -932,7 +1133,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -932,7 +1544,7 @@
      let exitedMessage: String? =
        !exitedUnasked ? nil
        : state["exitCode"] as? Int == 70 ? "本机引擎内存用完了，已经停下，可以重新启动。" : "本机引擎已退出，可以重新启动。"
@@ -353,7 +763,7 @@ index 03d8504..f70aeec 100644
      let shownError: String? = lastError ?? setupError ?? errorMessage ?? exitedMessage ?? lifecycleMessage
      let liveUrl: String? = active ? baseUrl : nil
      let liveToken: String? = active ? token : nil
-@@ -978,7 +1179,24 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -978,7 +1590,24 @@
  
    private func lifecycleChanged() {
      let error = lifecycle.failure
@@ -379,7 +789,7 @@ index 03d8504..f70aeec 100644
      lastLifecycleError = error
      emitStatus()
      if error == nil, let acknowledged = lifecycle.status()["acknowledgedRevision"] as? Int {
-@@ -1138,6 +1356,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1138,6 +1767,8 @@
      if let mode, mode != "normal" {
        throw EngineFailure("ios_unsupported", "iOS 宿主没有安全模式。")
      }
@@ -388,7 +798,7 @@ index 03d8504..f70aeec 100644
      let environment = try validated(env)
      let phase = native?.currentState()["phase"] as? String ?? "idle"
      if phase == "starting" || phase == "running" || pending == "start" { return }
-@@ -1173,6 +1393,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1173,6 +1804,7 @@
          try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
        }
        try writeInstructions(visualReplies: visualReplies)
@@ -396,7 +806,27 @@ index 03d8504..f70aeec 100644
        let migrated = ProfilePatchMigration.migrate(dshHome: dshHome)
        if !migrated.isEmpty {
          _ = appendLog("[dsh-app] migrated deprecated DSH 0.3 config key(s): " + migrated.joined(separator: ", "), stream: "system")
-@@ -1268,11 +1489,19 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1190,6 +1822,10 @@
+       NSTimeZone.resetSystemTimeZone()
+       var launchEnvironment = environment
+       launchEnvironment["TZ"] = TimeZone.current.identifier
++      // dsh-purge locates host packages via DSH_BASE; the iOS runtime
++      // tree lives outside DSH_HOME, so its own probing cannot find it.
++      launchEnvironment["DSH_BASE"] = installer.root
++        .appendingPathComponent("node_modules/@deepseek-ai", isDirectory: true).path
+       // Installation changes take effect at the next engine start. This is an
+       // App-owned snapshot, never a user environment/configuration override.
+       let linux = GuestRootfsInstaller(base: filesDirectory.appendingPathComponent("dsh-guest", isDirectory: true))
+@@ -1240,7 +1876,7 @@
+   private func validated(_ env: [String: Any]?) throws -> [String: String] {
+     let reserved: Set<String> = [
+       "NODE_OPTIONS", "NODE_PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DSH_HOME", "DSH_AGENTS_HOME",
+-      "NODE_COMPILE_CACHE", "HOME", "TMPDIR",
++      "NODE_COMPILE_CACHE", "HOME", "TMPDIR", "DSH_BASE",
+     ]
+     var result: [String: String] = [:]
+     for (key, value) in env ?? [:] {
+@@ -1268,11 +1904,19 @@
      emitStatus()
    }
  
@@ -418,7 +848,7 @@ index 03d8504..f70aeec 100644
      retirePhone()
      lifecycle.runtime(baseUrl: nil, token: nil)
      skills.stop(runtimeGeneration: runtimeGeneration)
-@@ -1353,8 +1582,10 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
+@@ -1353,8 +1997,10 @@
        lastErrorCode = errorCode
        emitStatus()
      }
