@@ -132,7 +132,7 @@ diff --git a/app/ios/Runner/EngineChannel.swift b/app/ios/Runner/EngineChannel.s
    private var lastStart: (env: [String: String], visualReplies: Bool)?
    private var initialized = false
  
-@@ -707,6 +738,574 @@
+@@ -707,6 +738,641 @@
      try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
      try? target.setResourceValues(values)
    }
@@ -196,6 +196,73 @@ diff --git a/app/ios/Runner/EngineChannel.swift b/app/ios/Runner/EngineChannel.s
 +    }
 +  }
 +
++  // One-time migration: dsh-go-unrestricted replaces dsh-purge (purge
++  // reapply needs a process restart iOS cannot do; unrestricted injects
++  // via system-prompt assembly and declares its own presets). Remove
++  // purge from the plugin store/profile and drop the old profile-patch
++  // purge entry + seeded preset-unrestricted insert (the unrestricted
++  // bundle declares preset-unrestricted itself; duplicates conflict).
++  private func migrateFromPurge(profile: URL, store: URL) {
++    let fm = FileManager.default
++    let marker = profile.appendingPathComponent(".unrestricted-migrated")
++    guard !fm.fileExists(atPath: marker.path) else { return }
++    let activeURL = store.appendingPathComponent("active.json")
++    if let data = try? Data(contentsOf: activeURL),
++       var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
++       var pkgs = obj["packages"] as? [String: String], pkgs["dsh-purge"] != nil {
++      pkgs.removeValue(forKey: "dsh-purge"); obj["packages"] = pkgs
++      if let out = try? JSONSerialization.data(withJSONObject: obj) {
++        try? out.write(to: activeURL, options: .atomic)
++      }
++    }
++    let pkgURL = profile.appendingPathComponent("package.json")
++    if let data = try? Data(contentsOf: pkgURL),
++       var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
++      var dsh = obj["dsh"] as? [String: Any] ?? [:]
++      var prof = dsh["profile"] as? [String: Any] ?? [:]
++      var bundles = prof["bundles"] as? [String] ?? []
++      var deps = obj["dependencies"] as? [String: String] ?? [:]
++      bundles.removeAll { $0 == "dsh-purge" }
++      deps.removeValue(forKey: "dsh-purge")
++      prof["bundles"] = bundles; dsh["profile"] = prof
++      obj["dsh"] = dsh; obj["dependencies"] = deps
++      if let out = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) {
++        try? out.write(to: pkgURL, options: .atomic)
++      }
++    }
++    let patchURL = profile.appendingPathComponent("cordis.patch.yml")
++    if let before = try? String(contentsOf: patchURL, encoding: .utf8) {
++      var kept: [String] = []
++      var block: [String] = []
++      func flush() {
++        if block.isEmpty { return }
++        let first = block[0].trimmingCharacters(in: .whitespaces)
++        let drop = first == "- id: dsh-purge"
++          || block.contains { $0.contains("id: preset-unrestricted") }
++        if !drop { kept.append(contentsOf: block) }
++        block = []
++      }
++      for line in before.components(separatedBy: "\n") {
++        if line.hasPrefix("- ") { flush(); block = [line] }
++        else if block.isEmpty {
++          if line.trimmingCharacters(in: .whitespaces) != "[]" { kept.append(line) }
++        } else { block.append(line) }
++      }
++      flush()
++      while let last = kept.last, last.trimmingCharacters(in: .whitespaces).isEmpty { kept.removeLast() }
++      let after = kept.isEmpty ? "[]\n" : kept.joined(separator: "\n") + "\n"
++      if after != before { try? after.write(to: patchURL, atomically: true, encoding: .utf8) }
++    }
++    let presetDir = dshHome.appendingPathComponent(".agent-presets/unrestricted", isDirectory: true)
++    if let yml = try? String(contentsOf: presetDir.appendingPathComponent("preset.yml"), encoding: .utf8),
++       yml.contains("dsh-purge") {
++      try? fm.removeItem(at: presetDir)
++    }
++    try? fm.createDirectory(at: profile, withIntermediateDirectories: true)
++    fm.createFile(atPath: marker.path, contents: Data())
++    _ = appendLog("[dsh-app] migrated dsh-purge to dsh-go-unrestricted", stream: "system")
++  }
++
 +  // Seed preinstalled plugins into the web profile once, directly in the
 +  // plugin store layout. iOS specialization strips the local-web preload,
 +  // so claimPreinstalled in local-web.mjs never runs here; do it natively.
@@ -203,13 +270,14 @@ diff --git a/app/ios/Runner/EngineChannel.swift b/app/ios/Runner/EngineChannel.s
 +    let fm = FileManager.default
 +    let profile = dshHome.appendingPathComponent("profiles/web", isDirectory: true)
 +    let store = profile.appendingPathComponent(".plugin-manager/ohos", isDirectory: true)
++    migrateFromPurge(profile: profile, store: store)
 +    let activeURL = store.appendingPathComponent("active.json")
 +    var packages: [String: String] = [:]
 +    if let data = try? Data(contentsOf: activeURL),
 +       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
 +       let pkgs = obj["packages"] as? [String: String] { packages = pkgs }
 +    var activeChanged = false
-+    for (name, version) in [("dsh-go-workbuddy-optimize", "1.9.26"), ("dsh-purge", "1.1.85")] {
++    for (name, version) in [("dsh-go-workbuddy-optimize", "1.9.26"), ("dsh-go-unrestricted", "1.7.67")] {
 +      let marker = profile.appendingPathComponent(".preinstalled-seeded-\(name)")
 +      if let target = packages[name] {
 +        // Already claimed: repair generations claimed by older builds
@@ -268,7 +336,7 @@ diff --git a/app/ios/Runner/EngineChannel.swift b/app/ios/Runner/EngineChannel.s
 +      var bundles = prof["bundles"] as? [String] ?? []
 +      var deps = obj["dependencies"] as? [String: String] ?? [:]
 +      var changed = false
-+      for (name, version) in [("dsh-go-workbuddy-optimize", "1.9.26"), ("dsh-purge", "1.1.85")] where packages[name] != nil {
++      for (name, version) in [("dsh-go-workbuddy-optimize", "1.9.26"), ("dsh-go-unrestricted", "1.7.67")] where packages[name] != nil {
 +        if !bundles.contains(name) { bundles.append(name); changed = true }
 +        if deps[name] == nil { deps[name] = version; changed = true }
 +      }
@@ -279,9 +347,8 @@ diff --git a/app/ios/Runner/EngineChannel.swift b/app/ios/Runner/EngineChannel.s
 +        }
 +      }
 +    }
-+    if packages["dsh-purge"] != nil {
-+      repairPurgeAutoApply(profile: profile)
-+      seedUnrestrictedPreset(profile: profile)
++    if packages["dsh-go-unrestricted"] != nil {
++      _ = appendLog("[dsh-app] unrestricted preset seeded", stream: "system")
 +    }
 +  }
 +
@@ -834,7 +901,7 @@ diff --git a/runtime/boot/local-web.mjs b/runtime/boot/local-web.mjs
  const dir = resolveProfileDir(name);
  const filename = join(dir, 'package.json');
  const bundle = '@deepseek-ai/dsh-client-ui-exec-host';
-+const preinstalled = [{ name: 'dsh-go-workbuddy-optimize', version: '1.9.26' }, { name: 'dsh-purge', version: '1.1.85' }];
++const preinstalled = [{ name: 'dsh-go-workbuddy-optimize', version: '1.9.26' }, { name: 'dsh-go-unrestricted', version: '1.7.67' }];
  await mkdir(dir, { recursive: true });
  await withFileLock(filename, async () => {
    if (!existsSync(filename)) initProfile(dir, PROFILE_TEMPLATES.web.bundles);
@@ -948,27 +1015,27 @@ diff --git a/runtime/boot/local-web.mjs b/runtime/boot/local-web.mjs
  if (name === 'web') {
 +  try { claimPreinstalled(dir); }
 +  catch (error) { console.warn('[dsh-app] preinstalled claim failed:', String(error?.message ?? error)); }
-+  await seedPurgeAutoApply(dir);
++  // dsh-purge replaced by dsh-go-unrestricted; no autoApply seed.
    const homePatch = join(dirname(dirname(dir)), 'cordis.patch.yml');
    if (existsSync(homePatch)) {
      await withFileLock(homePatch, () => migratePatchFile(homePatch));
 diff --git a/tooling/ios/embed-engine.sh b/tooling/ios/embed-engine.sh
 --- a/tooling/ios/embed-engine.sh
 +++ b/tooling/ios/embed-engine.sh
-@@ -70,6 +70,17 @@
+@@ -70,7 +70,18 @@
  cp -R "$BUILT/DshFlock.framework" "$BUILT/DshRequireBuiltin.framework" "$FRAMEWORKS/"
  cp -R "$GUEST_BUILT/DshGuest.framework" "$GUEST_BUILT/DshGuestBridge.framework" "$FRAMEWORKS/"
  cp "$ENGINE/runtime.zip" "$RESOURCES/dsh-runtime/runtime.zip"
-+# Preinstalled plugins (WorkBuddy optimize iOS bridge build, dsh-purge):
++# Preinstalled plugins (WorkBuddy optimize iOS bridge build, unrestricted):
 +# seeded into the web profile on engine start by EngineChannel.
 +mkdir -p "$RESOURCES/dsh-runtime/plugins"
 +if [ -d "$ENGINE/workbuddy-optimize" ]; then
 +  rm -rf "$RESOURCES/dsh-runtime/plugins/dsh-go-workbuddy-optimize"
 +  cp -R "$ENGINE/workbuddy-optimize" "$RESOURCES/dsh-runtime/plugins/dsh-go-workbuddy-optimize"
 +fi
-+if [ -d "$ENGINE/dsh-purge" ]; then
-+  rm -rf "$RESOURCES/dsh-runtime/plugins/dsh-purge"
-+  cp -R "$ENGINE/dsh-purge" "$RESOURCES/dsh-runtime/plugins/dsh-purge"
++if [ -d "$ENGINE/dsh-go-unrestricted" ]; then
++  rm -rf "$RESOURCES/dsh-runtime/plugins/dsh-go-unrestricted"
++  cp -R "$ENGINE/dsh-go-unrestricted" "$RESOURCES/dsh-runtime/plugins/dsh-go-unrestricted"
 +fi
  # The phone tools' backend is iOS's own, so it isn't in the archive runtime/ohos composes.
  mkdir -p "$RESOURCES/dsh-runtime/phone"
