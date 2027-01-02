@@ -118,7 +118,7 @@ workflows:
           grep -q "lock.json repaired" /tmp/runner.strings || { echo "MISSING lock.json repair in Runner binary"; exit 1; }
           grep -q "unrestricted preset seeded" /tmp/runner.strings || { echo "MISSING unrestricted preset seed in Runner binary"; exit 1; }
           grep -q "DSH_BASE" /tmp/runner.strings || { echo "MISSING DSH_BASE in Runner binary"; exit 1; }
-          grep -q "seedPreinstalledPlugins\|preinstalled.*claimed into plugin store" /tmp/runner.strings || { echo "MISSING preinstalled claim in Runner binary"; exit 1; }
+          grep -q "claimed into plugin store" /tmp/runner.strings || { echo "MISSING preinstalled claim in Runner binary"; exit 1; }
           size=$(stat -f%z DSH-Go-2.4.0-grace-engine-unsigned.ipa)
           echo "IPA size: $size bytes"
           test "$size" -gt 140000000 || { echo "IPA too small, engine missing"; exit 1; }
