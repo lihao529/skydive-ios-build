@@ -110,14 +110,15 @@ workflows:
           mkdir -p artifacts
           cp "$RUNNER_TEMP/DSH-Go-unsigned.ipa" artifacts/DSH-Go-2.4.0-unrestricted-unsigned.ipa
           cd artifacts
+          unzip -l DSH-Go-2.4.0-unrestricted-unsigned.ipa > /tmp/ipa.listing
           for name in DshNodeHost DshFlock DshRequireBuiltin DshGuest DshGuestBridge; do
-            unzip -l DSH-Go-2.4.0-unrestricted-unsigned.ipa | grep -q "Frameworks/$name.framework/$name" || { echo "MISSING $name in IPA"; exit 1; }
+            grep -q "Frameworks/$name.framework/$name" /tmp/ipa.listing || { echo "MISSING $name in IPA"; exit 1; }
           done
-          unzip -l DSH-Go-2.4.0-unrestricted-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-go-workbuddy-optimize/lib/index.js" || { echo "MISSING preinstalled plugin in IPA"; exit 1; }
-          unzip -l DSH-Go-2.4.0-unrestricted-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-go-workbuddy-optimize/bridge/bridge.mjs" || { echo "MISSING plugin bridge in IPA"; exit 1; }
-          unzip -l DSH-Go-2.4.0-unrestricted-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-go-unrestricted/lib/index.js" || { echo "MISSING dsh-go-unrestricted in IPA"; exit 1; }
-          unzip -l DSH-Go-2.4.0-unrestricted-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-go-unrestricted/package.json" || { echo "MISSING dsh-go-unrestricted package.json in IPA"; exit 1; }
-          unzip -l DSH-Go-2.4.0-unrestricted-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-go-unrestricted/cordis.patch.yml" || { echo "MISSING unrestricted cordis.patch.yml in IPA"; exit 1; }
+          grep -q "dsh-runtime/plugins/dsh-go-workbuddy-optimize/lib/index.js" /tmp/ipa.listing || { echo "MISSING preinstalled plugin in IPA"; exit 1; }
+          grep -q "dsh-runtime/plugins/dsh-go-workbuddy-optimize/bridge/bridge.mjs" /tmp/ipa.listing || { echo "MISSING plugin bridge in IPA"; exit 1; }
+          grep -q "dsh-runtime/plugins/dsh-go-unrestricted/lib/index.js" /tmp/ipa.listing || { echo "MISSING dsh-go-unrestricted in IPA"; exit 1; }
+          grep -q "dsh-runtime/plugins/dsh-go-unrestricted/package.json" /tmp/ipa.listing || { echo "MISSING dsh-go-unrestricted package.json in IPA"; exit 1; }
+          grep -q "dsh-runtime/plugins/dsh-go-unrestricted/cordis.patch.yml" /tmp/ipa.listing || { echo "MISSING unrestricted cordis.patch.yml in IPA"; exit 1; }
           unzip -p DSH-Go-2.4.0-unrestricted-unsigned.ipa "Payload/Runner.app/Runner" > /tmp/runner.bin
           strings /tmp/runner.bin > /tmp/runner.strings
           grep -q "lock.json repaired" /tmp/runner.strings || { echo "MISSING lock.json repair in Runner binary"; exit 1; }
