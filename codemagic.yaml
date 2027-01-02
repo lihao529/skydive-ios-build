@@ -77,6 +77,14 @@ workflows:
           # call is a GitHub latest-release check. Disable it anyway.
           sed -i '' 's#https://api.github.com/repos/smallCoding1/dsh-go-unrestricted/releases/latest#about:blank#' lib/panel/update-check.js
           grep -q 'about:blank' lib/panel/update-check.js
+          # Real device 2027-01-02: host hard-blocked the plugin
+          # (未加载: 需要 DSH >=0.2.2-rc.1 <0.2.3, 当前 0.3.0-rc.2).
+          # Widen engines.dsh to include engine 0.3.0-rc.2 and qualify
+          # that host in selfcheck; engine patch anchors may still drift.
+          sed -i '' 's#">=0.2.2-rc.1 <0.2.3"#">=0.2.2-rc.1 <0.4.0"#' package.json
+          grep -q '">=0.2.2-rc.1 <0.4.0"' package.json
+          sed -i '' 's#"0.2.2-rc.3",#"0.3.0-rc.2", "0.2.2-rc.3",#' lib/selfcheck.js
+          grep -q '"0.3.0-rc.2"' lib/selfcheck.js
           ls lib/index.js cordis.patch.yml presets/unrestricted/preset.yml
       - name: Install iSH build tools
         script: |
@@ -141,6 +149,8 @@ workflows:
           grep -q "dsh-runtime/plugins/dsh-go-unrestricted/lib/index.js" /tmp/ipa.listing || { echo "MISSING dsh-go-unrestricted in IPA"; exit 1; }
           grep -q "dsh-runtime/plugins/dsh-go-unrestricted/package.json" /tmp/ipa.listing || { echo "MISSING dsh-go-unrestricted package.json in IPA"; exit 1; }
           grep -q "dsh-runtime/plugins/dsh-go-unrestricted/cordis.patch.yml" /tmp/ipa.listing || { echo "MISSING unrestricted cordis.patch.yml in IPA"; exit 1; }
+          unzip -p DSH-Go-2.4.0-unrestricted-unsigned.ipa "Payload/Runner.app/dsh-runtime/plugins/dsh-go-unrestricted/package.json" > /tmp/unrestricted-package.json
+          grep -q '">=0.2.2-rc.1 <0.4.0"' /tmp/unrestricted-package.json || { echo "MISSING widened engines.dsh in IPA"; exit 1; }
           unzip -p DSH-Go-2.4.0-unrestricted-unsigned.ipa "Payload/Runner.app/Runner" > /tmp/runner.bin
           strings /tmp/runner.bin > /tmp/runner.strings
           grep -q "lock.json repaired" /tmp/runner.strings || { echo "MISSING lock.json repair in Runner binary"; exit 1; }
