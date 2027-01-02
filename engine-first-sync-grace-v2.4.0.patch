@@ -1022,7 +1022,7 @@ diff --git a/runtime/boot/local-web.mjs b/runtime/boot/local-web.mjs
 diff --git a/tooling/ios/embed-engine.sh b/tooling/ios/embed-engine.sh
 --- a/tooling/ios/embed-engine.sh
 +++ b/tooling/ios/embed-engine.sh
-@@ -70,7 +70,18 @@
+@@ -70,6 +70,17 @@
  cp -R "$BUILT/DshFlock.framework" "$BUILT/DshRequireBuiltin.framework" "$FRAMEWORKS/"
  cp -R "$GUEST_BUILT/DshGuest.framework" "$GUEST_BUILT/DshGuestBridge.framework" "$FRAMEWORKS/"
  cp "$ENGINE/runtime.zip" "$RESOURCES/dsh-runtime/runtime.zip"

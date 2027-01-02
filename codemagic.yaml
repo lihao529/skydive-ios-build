@@ -21,6 +21,7 @@ workflows:
     scripts:
       - name: Clone upstream v2.4.0 and apply grace patch
         script: |
+          set -e
           mkdir -p "$RUNNER_TEMP"
           for i in 1 2 3; do
             git clone --depth 1 --branch v2.4.0 https://github.com/ccch1mneyyy/dsh-Go.git upstream && break || sleep 15
@@ -102,10 +103,13 @@ workflows:
           flutter gen-l10n
       - name: Archive and verify engine inside app
         script: |
+          set -e
           export PATH="$HOME/.cargo/bin:$PATH"
           cd upstream
           test -f app/ios/Engine/workbuddy-optimize/lib/index.js
           test -f app/ios/Engine/dsh-go-unrestricted/lib/index.js
+          grep -q "seedPreinstalledPlugins" app/ios/Runner/EngineChannel.swift
+          grep -q "lock.json repaired" app/ios/Runner/EngineChannel.swift
           bash tooling/ios/check-archive.sh
           test -s "$RUNNER_TEMP/DSH-Go-unsigned.ipa"
           # Xcode embed phase silently skipped plugin copy in build #10
