@@ -10,7 +10,7 @@
 # with the locked composition/patches, so do not bump it here.
 workflows:
   dsh-go-ios:
-    name: DSH Go iOS unsigned (v2.4.0 + grace + unrestricted)
+    name: DSH Go iOS unsigned (v2.4.0 + grace + purge-community)
     max_build_duration: 120
     instance_type: mac_mini_m2
     environment:
@@ -30,7 +30,7 @@ workflows:
           git -C upstream apply ../engine-first-sync-grace-v2.4.0.patch
           git -C upstream diff --stat
           grep -q "seedPreinstalledPlugins" upstream/app/ios/Runner/EngineChannel.swift
-          grep -q "dsh-runtime/plugins/dsh-go-unrestricted" upstream/tooling/ios/embed-engine.sh
+          grep -q "dsh-runtime/plugins/dsh-purge-community" upstream/tooling/ios/embed-engine.sh
           grep -E '"dshVersion"|"nodeVersion"' upstream/runtime/ohos/package/composition.json
       - name: Install Rust toolchain (retry download)
         script: |
@@ -63,29 +63,36 @@ workflows:
           cp "$CM_BUILD_DIR/workbuddy-optimize/bridge.mjs" bridge/bridge.mjs
           grep -q '"name": "dsh-go-workbuddy-optimize"' package.json
           ls lib/index.js bridge/bridge.mjs
-      - name: Fetch preinstalled dsh-go-unrestricted plugin (pinned, reviewed)
+      - name: Fetch preinstalled dsh-purge-community plugin (pinned, reviewed)
         script: |
+          set -e
           cd upstream
-          mkdir -p app/ios/Engine/dsh-go-unrestricted
-          cd app/ios/Engine/dsh-go-unrestricted
-          for i in 1 2 3; do curl -fsSL -o unrestricted.tgz https://codeload.github.com/fmwgz8n4hr-dotcom/dsh-go-unrestricted/tar.gz/93b408b4240e4423e761bd5a51f7de5fa6a16f89 && break || sleep 15; done
-          tar xzf unrestricted.tgz --strip-components=1
-          rm unrestricted.tgz
-          grep -q '"name": "dsh-go-unrestricted"' package.json
-          grep -q '"version": "1.7.67"' package.json
-          # Reviewed 2027-01-02: no exfiltration/key theft; sole outbound
-          # call is a GitHub latest-release check. Disable it anyway.
-          sed -i '' 's#https://api.github.com/repos/smallCoding1/dsh-go-unrestricted/releases/latest#about:blank#' lib/panel/update-check.js
-          grep -q 'about:blank' lib/panel/update-check.js
-          # Real device 2027-01-02: host hard-blocked the plugin
-          # (未加载: 需要 DSH >=0.2.2-rc.1 <0.2.3, 当前 0.3.0-rc.2).
-          # Widen engines.dsh to include engine 0.3.0-rc.2 and qualify
-          # that host in selfcheck; engine patch anchors may still drift.
-          sed -i '' 's#">=0.2.2-rc.1 <0.2.3"#">=0.2.2-rc.1 <0.4.0"#' package.json
-          grep -q '">=0.2.2-rc.1 <0.4.0"' package.json
-          sed -i '' 's#"0.2.2-rc.3",#"0.3.0-rc.2", "0.2.2-rc.3",#' lib/selfcheck.js
-          grep -q '"0.3.0-rc.2"' lib/selfcheck.js
-          ls lib/index.js cordis.patch.yml presets/unrestricted/preset.yml
+          mkdir -p app/ios/Engine/dsh-purge-community
+          cd app/ios/Engine/dsh-purge-community
+          for i in 1 2 3; do curl -fsSL -o purge.tgz https://github.com/kingcharleslzy-ai/dsh-purge/releases/download/v1.9.18/dsh-purge-community-1.9.18.tgz && break || sleep 15; done
+          echo "caa759fce7745f3d734c01c945901c20b02cc2a41977abcaeed2fbbc0d631d43  purge.tgz" | shasum -a 256 -c -
+          tar xzf purge.tgz --strip-components=1
+          rm purge.tgz
+          grep -q '"name": "dsh-purge-community"' package.json
+          grep -q '"version": "1.9.18"' package.json
+          grep -q '"0.3.0-rc.2": "compatible"' package.json
+          # Reviewed 2027-01-02: outbound only GitHub/jsdelivr update
+          # check/download (autoUpdateOnStart stays false); child_process
+          # is desktop/Windows/macOS paths; no eval/obfuscation/key theft.
+          # Drop Windows installer binary, enable auto-apply + verbose.
+          rm -f lib/official-installer.exe
+          sed -i '' 's/autoApplyOnStart: false/autoApplyOnStart: true/' cordis.patch.yml
+          sed -i '' 's/verbose: false/verbose: true/' cordis.patch.yml
+          grep -q 'autoApplyOnStart: true' cordis.patch.yml
+          grep -q 'autoUpdateOnStart: false' cordis.patch.yml
+          # Sole runtime dep yaml@2.9.1: preinstall claim does not run
+          # npm install, so bundle it under the plugin node_modules.
+          for i in 1 2 3; do npm pack yaml@2.9.1 && break || sleep 15; done
+          mkdir -p node_modules/yaml
+          tar xzf yaml-2.9.1.tgz --strip-components=1 -C node_modules/yaml
+          rm yaml-2.9.1.tgz
+          grep -q '"version": "2.9.1"' node_modules/yaml/package.json
+          ls lib/index.js cordis.patch.yml node_modules/yaml/package.json
       - name: Install iSH build tools
         script: |
           brew install llvm lld
@@ -115,7 +122,7 @@ workflows:
           export PATH="$HOME/.cargo/bin:$PATH"
           cd upstream
           test -f app/ios/Engine/workbuddy-optimize/lib/index.js
-          test -f app/ios/Engine/dsh-go-unrestricted/lib/index.js
+          test -f app/ios/Engine/dsh-purge-community/lib/index.js
           grep -q "seedPreinstalledPlugins" app/ios/Runner/EngineChannel.swift
           grep -q "lock.json repaired" app/ios/Runner/EngineChannel.swift
           bash tooling/ios/check-archive.sh
@@ -127,37 +134,38 @@ workflows:
           (cd "$RUNNER_TEMP/ipa-inject" && unzip -q "$RUNNER_TEMP/DSH-Go-unsigned.ipa")
           plugins="$RUNNER_TEMP/ipa-inject/Payload/Runner.app/dsh-runtime/plugins"
           mkdir -p "$plugins"
-          rm -rf "$plugins/dsh-go-workbuddy-optimize" "$plugins/dsh-go-unrestricted"
+          rm -rf "$plugins/dsh-go-workbuddy-optimize" "$plugins/dsh-purge-community"
           cp -R app/ios/Engine/workbuddy-optimize "$plugins/dsh-go-workbuddy-optimize"
-          cp -R app/ios/Engine/dsh-go-unrestricted "$plugins/dsh-go-unrestricted"
+          cp -R app/ios/Engine/dsh-purge-community "$plugins/dsh-purge-community"
           test -f "$plugins/dsh-go-workbuddy-optimize/bridge/bridge.mjs"
-          test -f "$plugins/dsh-go-unrestricted/cordis.patch.yml"
+          test -f "$plugins/dsh-purge-community/cordis.patch.yml"
           rm -f "$RUNNER_TEMP/DSH-Go-unsigned.ipa"
           (cd "$RUNNER_TEMP/ipa-inject" && /usr/bin/ditto -c -k --keepParent Payload "$RUNNER_TEMP/DSH-Go-unsigned.ipa")
           ls -lh "$RUNNER_TEMP/DSH-Go-unsigned.ipa"
       - name: Verify IPA contains engine and package
         script: |
           mkdir -p artifacts
-          cp "$RUNNER_TEMP/DSH-Go-unsigned.ipa" artifacts/DSH-Go-2.4.0-unrestricted-unsigned.ipa
+          cp "$RUNNER_TEMP/DSH-Go-unsigned.ipa" artifacts/DSH-Go-2.4.0-purge-community-unsigned.ipa
           cd artifacts
-          unzip -l DSH-Go-2.4.0-unrestricted-unsigned.ipa > /tmp/ipa.listing
+          unzip -l DSH-Go-2.4.0-purge-community-unsigned.ipa > /tmp/ipa.listing
           for name in DshNodeHost DshFlock DshRequireBuiltin DshGuest DshGuestBridge; do
             grep -q "Frameworks/$name.framework/$name" /tmp/ipa.listing || { echo "MISSING $name in IPA"; exit 1; }
           done
           grep -q "dsh-runtime/plugins/dsh-go-workbuddy-optimize/lib/index.js" /tmp/ipa.listing || { echo "MISSING preinstalled plugin in IPA"; exit 1; }
           grep -q "dsh-runtime/plugins/dsh-go-workbuddy-optimize/bridge/bridge.mjs" /tmp/ipa.listing || { echo "MISSING plugin bridge in IPA"; exit 1; }
-          grep -q "dsh-runtime/plugins/dsh-go-unrestricted/lib/index.js" /tmp/ipa.listing || { echo "MISSING dsh-go-unrestricted in IPA"; exit 1; }
-          grep -q "dsh-runtime/plugins/dsh-go-unrestricted/package.json" /tmp/ipa.listing || { echo "MISSING dsh-go-unrestricted package.json in IPA"; exit 1; }
-          grep -q "dsh-runtime/plugins/dsh-go-unrestricted/cordis.patch.yml" /tmp/ipa.listing || { echo "MISSING unrestricted cordis.patch.yml in IPA"; exit 1; }
-          unzip -p DSH-Go-2.4.0-unrestricted-unsigned.ipa "Payload/Runner.app/dsh-runtime/plugins/dsh-go-unrestricted/package.json" > /tmp/unrestricted-package.json
-          grep -q '">=0.2.2-rc.1 <0.4.0"' /tmp/unrestricted-package.json || { echo "MISSING widened engines.dsh in IPA"; exit 1; }
-          unzip -p DSH-Go-2.4.0-unrestricted-unsigned.ipa "Payload/Runner.app/Runner" > /tmp/runner.bin
+          grep -q "dsh-runtime/plugins/dsh-purge-community/lib/index.js" /tmp/ipa.listing || { echo "MISSING dsh-purge-community in IPA"; exit 1; }
+          grep -q "dsh-runtime/plugins/dsh-purge-community/package.json" /tmp/ipa.listing || { echo "MISSING dsh-purge-community package.json in IPA"; exit 1; }
+          grep -q "dsh-runtime/plugins/dsh-purge-community/cordis.patch.yml" /tmp/ipa.listing || { echo "MISSING purge-community cordis.patch.yml in IPA"; exit 1; }
+          unzip -p DSH-Go-2.4.0-purge-community-unsigned.ipa "Payload/Runner.app/dsh-runtime/plugins/dsh-purge-community/package.json" > /tmp/purge-package.json
+          grep -q '"version": "1.9.18"' /tmp/purge-package.json || { echo "MISSING purge-community 1.9.18 in IPA"; exit 1; }
+          grep -q "dsh-runtime/plugins/dsh-purge-community/node_modules/yaml/package.json" /tmp/ipa.listing || { echo "MISSING yaml dep in IPA"; exit 1; }
+          unzip -p DSH-Go-2.4.0-purge-community-unsigned.ipa "Payload/Runner.app/Runner" > /tmp/runner.bin
           strings /tmp/runner.bin > /tmp/runner.strings
           grep -q "lock.json repaired" /tmp/runner.strings || { echo "MISSING lock.json repair in Runner binary"; exit 1; }
           grep -q "unrestricted preset seeded" /tmp/runner.strings || { echo "MISSING unrestricted preset seed in Runner binary"; exit 1; }
           grep -q "DSH_BASE" /tmp/runner.strings || { echo "MISSING DSH_BASE in Runner binary"; exit 1; }
           grep -q "claimed into plugin store" /tmp/runner.strings || { echo "MISSING preinstalled claim in Runner binary"; exit 1; }
-          size=$(stat -f%z DSH-Go-2.4.0-unrestricted-unsigned.ipa)
+          size=$(stat -f%z DSH-Go-2.4.0-purge-community-unsigned.ipa)
           echo "IPA size: $size bytes"
           test "$size" -gt 140000000 || { echo "IPA too small, engine missing"; exit 1; }
           ls -lh
