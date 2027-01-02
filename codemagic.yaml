@@ -28,6 +28,8 @@ workflows:
           git -C upstream apply --check ../engine-first-sync-grace-v2.4.0.patch
           git -C upstream apply ../engine-first-sync-grace-v2.4.0.patch
           git -C upstream diff --stat
+          grep -q "seedPreinstalledPlugins" upstream/app/ios/Runner/EngineChannel.swift
+          grep -q "dsh-runtime/plugins/dsh-go-unrestricted" upstream/tooling/ios/embed-engine.sh
           grep -E '"dshVersion"|"nodeVersion"' upstream/runtime/ohos/package/composition.json
       - name: Install Rust toolchain (retry download)
         script: |
@@ -102,8 +104,24 @@ workflows:
         script: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cd upstream
+          test -f app/ios/Engine/workbuddy-optimize/lib/index.js
+          test -f app/ios/Engine/dsh-go-unrestricted/lib/index.js
           bash tooling/ios/check-archive.sh
           test -s "$RUNNER_TEMP/DSH-Go-unsigned.ipa"
+          # Xcode embed phase silently skipped plugin copy in build #10
+          # (no plugins dir, no seed strings): inject seeds into IPA
+          # directly so packaging does not depend on that phase alone.
+          rm -rf "$RUNNER_TEMP/ipa-inject" && mkdir -p "$RUNNER_TEMP/ipa-inject"
+          (cd "$RUNNER_TEMP/ipa-inject" && unzip -q "$RUNNER_TEMP/DSH-Go-unsigned.ipa")
+          plugins="$RUNNER_TEMP/ipa-inject/Payload/Runner.app/dsh-runtime/plugins"
+          mkdir -p "$plugins"
+          rm -rf "$plugins/dsh-go-workbuddy-optimize" "$plugins/dsh-go-unrestricted"
+          cp -R app/ios/Engine/workbuddy-optimize "$plugins/dsh-go-workbuddy-optimize"
+          cp -R app/ios/Engine/dsh-go-unrestricted "$plugins/dsh-go-unrestricted"
+          test -f "$plugins/dsh-go-workbuddy-optimize/bridge/bridge.mjs"
+          test -f "$plugins/dsh-go-unrestricted/cordis.patch.yml"
+          rm -f "$RUNNER_TEMP/DSH-Go-unsigned.ipa"
+          (cd "$RUNNER_TEMP/ipa-inject" && /usr/bin/ditto -c -k --keepParent Payload "$RUNNER_TEMP/DSH-Go-unsigned.ipa")
           ls -lh "$RUNNER_TEMP/DSH-Go-unsigned.ipa"
       - name: Verify IPA contains engine and package
         script: |

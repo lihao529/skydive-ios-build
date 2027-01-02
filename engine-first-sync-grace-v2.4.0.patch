@@ -1029,14 +1029,14 @@ diff --git a/tooling/ios/embed-engine.sh b/tooling/ios/embed-engine.sh
 +# Preinstalled plugins (WorkBuddy optimize iOS bridge build, unrestricted):
 +# seeded into the web profile on engine start by EngineChannel.
 +mkdir -p "$RESOURCES/dsh-runtime/plugins"
-+if [ -d "$ENGINE/workbuddy-optimize" ]; then
++test -d "$ENGINE/workbuddy-optimize" || { echo "error: preinstalled workbuddy-optimize missing from Engine"; exit 1; }
 +  rm -rf "$RESOURCES/dsh-runtime/plugins/dsh-go-workbuddy-optimize"
 +  cp -R "$ENGINE/workbuddy-optimize" "$RESOURCES/dsh-runtime/plugins/dsh-go-workbuddy-optimize"
-+fi
-+if [ -d "$ENGINE/dsh-go-unrestricted" ]; then
++test -f "$RESOURCES/dsh-runtime/plugins/dsh-go-workbuddy-optimize/lib/index.js"
++test -d "$ENGINE/dsh-go-unrestricted" || { echo "error: preinstalled dsh-go-unrestricted missing from Engine"; exit 1; }
 +  rm -rf "$RESOURCES/dsh-runtime/plugins/dsh-go-unrestricted"
 +  cp -R "$ENGINE/dsh-go-unrestricted" "$RESOURCES/dsh-runtime/plugins/dsh-go-unrestricted"
-+fi
++test -f "$RESOURCES/dsh-runtime/plugins/dsh-go-unrestricted/lib/index.js"
  # The phone tools' backend is iOS's own, so it isn't in the archive runtime/ohos composes.
  mkdir -p "$RESOURCES/dsh-runtime/phone"
  for file in actions.mjs bridge.mjs plugin.mjs descriptions.mjs catalog.json; do
