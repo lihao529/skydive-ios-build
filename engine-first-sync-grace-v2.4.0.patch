@@ -1,0 +1,975 @@
+diff --git a/app/ios/Runner/EngineChannel.swift b/app/ios/Runner/EngineChannel.swift
+--- a/app/ios/Runner/EngineChannel.swift
++++ b/app/ios/Runner/EngineChannel.swift
+@@ -314,11 +314,14 @@
+   private var retry: DispatchWorkItem?
+   private var task: URLSessionTask?
+   private var refusals = 0
++  private var firstSyncDeadline: DispatchTime?
++  private var everAcknowledged = false
++  private var lastStage = "none"
+ 
+   private let queue: DispatchQueue
+   private let updateNative: (Bool, Bool) -> Void
+   private let changed: () -> Void
+-  private let lostServer: () -> Void
++  private let lostServer: (String) -> Void
+   private lazy var session: URLSession = {
+     let configuration = URLSessionConfiguration.ephemeral
+     configuration.httpCookieStorage = nil
+@@ -331,7 +334,7 @@
+   }()
+ 
+   init(queue: DispatchQueue, updateNative: @escaping (Bool, Bool) -> Void,
+-       changed: @escaping () -> Void, lostServer: @escaping () -> Void) {
++       changed: @escaping () -> Void, lostServer: @escaping (String) -> Void) {
+     self.queue = queue
+     self.updateNative = updateNative
+     self.changed = changed
+@@ -396,6 +399,8 @@
+     acknowledged = -1
+     failure = nil
+     refusals = 0
++    everAcknowledged = false
++    firstSyncDeadline = baseUrl == nil ? nil : .now() + 60
+     push()
+     if baseUrl == nil { changed() }
+   }
+@@ -425,9 +430,15 @@
+       if let code {
+         self.failure = code
+         // A busy JS loop can time out while the listener is still healthy.
++        // Only consecutive connection refusals prove the listener is gone.
+         self.refusals = code == "ios_lifecycle_cannot_connect" ? self.refusals + 1 : 0
+-        if self.foreground, self.refusals >= 2 {
+-          self.lostServer()
++        let inFirstSyncGrace = self.foreground && !self.everAcknowledged && (self.firstSyncDeadline.map { DispatchTime.now() < $0 } ?? false)
++        // Refusals inside the 60s first-sync grace window must not
++        // accumulate: plugin settings writes can block the JS loop for
++        // ~52s on first start. Only post-grace refusals count.
++        if inFirstSyncGrace { self.refusals = 0 }
++        if self.foreground, self.refusals >= 2, !inFirstSyncGrace {
++          self.lostServer("stage=\(self.lastStage) code=\(code) generation=\(generation) revision=\(revision) everAck=\(self.everAcknowledged)")
+           return
+         }
+         let item = DispatchWorkItem { [weak self] in
+@@ -437,10 +448,15 @@
+           self.push()
+         }
+         self.retry = item
+-        self.queue.asyncAfter(deadline: .now() + self.retryDelay, execute: item)
++        // Poll briskly during first-sync grace so sync lands as soon as the
++        // listener is up, instead of backing off to 30s.
++        let delay = inFirstSyncGrace ? min(self.retryDelay, 4) : self.retryDelay
++        self.queue.asyncAfter(deadline: .now() + delay, execute: item)
+         self.retryDelay = min(self.retryDelay * 2, 30)
+       } else {
+         self.acknowledged = revision
++        self.everAcknowledged = true
++        self.firstSyncDeadline = nil
+         self.failure = nil
+         self.refusals = 0
+       }
+@@ -469,13 +485,20 @@
+     return "ios_lifecycle_unavailable"
+   }
+ 
++  private func requestTimeout() -> TimeInterval {
++    guard foreground, !everAcknowledged, let deadline = firstSyncDeadline else { return 4 }
++    return min(15, max(4, Double(deadline.uptimeNanoseconds &- DispatchTime.now().uptimeNanoseconds) / 1_000_000_000))
++  }
++
+   private func authenticate(origin: String, token: String, current: @escaping () -> Bool, done: @escaping (String?) -> Void) {
++    lastStage = "auth-get"
+     var allowed = CharacterSet.alphanumerics
+     allowed.insert(charactersIn: "-_")
+     guard let encoded = token.addingPercentEncoding(withAllowedCharacters: allowed),
+       let url = URL(string: origin + "/?token=" + encoded)
+     else { return done("ios_lifecycle_endpoint") }
+-    let request = URLRequest(url: url)
++    var request = URLRequest(url: url)
++    request.timeoutInterval = requestTimeout()
+     task = session.dataTask(with: request) { [weak self] _, response, error in
+       guard let self, current() else { return }
+       guard error == nil, let http = response as? HTTPURLResponse else { return done(Self.transportFailure(error)) }
+@@ -489,8 +512,10 @@
+   }
+ 
+   private func send(origin: String, revision: Int, current: @escaping () -> Bool, done: @escaping (String?) -> Void) {
++    lastStage = "lifecycle-post"
+     guard let url = URL(string: origin + "/dsh-go/v1/lifecycle"), let cookie else { return done("ios_lifecycle_endpoint") }
+     var request = URLRequest(url: url)
++    request.timeoutInterval = requestTimeout()
+     request.httpMethod = "POST"
+     request.setValue(cookie, forHTTPHeaderField: "Cookie")
+     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+@@ -562,7 +587,7 @@
+       self?.native?.updateLifecycle(foreground: foreground, continued: continued)
+     },
+     changed: { [weak self] in self?.lifecycleChanged() },
+-    lostServer: { [weak self] in self?.restartAfterLostServer() })
++    lostServer: { [weak self] reason in self?.restartAfterLostServer(reason: reason) })
+ 
+   private var sink: FlutterEventSink?
+   private var archive: RuntimeArchive?
+@@ -571,6 +596,10 @@
+   private var setupError: String?
+   private var lastError: String?
+   private var lastLifecycleError: String?
++  // Notice debounce: returning to foreground routinely fails the first sync
++  // while Node wakes; only surface the notice if failure persists.
++  private var lifecycleNoticeWork: DispatchWorkItem?
++  private var lifecycleNoticeVisible = false
+   private var failureLines: [String] = []
+   private var pending: String?
+   private var requestedStop = false
+@@ -587,6 +616,8 @@
+   private var lastExitCode: Int?
+   private var lastErrorCode = ""
+   private var queuedStart: (env: [String: String], visualReplies: Bool)?
++  private var autoRestarts = 0
++  private var restartNotBefore: DispatchTime?
+   private var lastStart: (env: [String: String], visualReplies: Bool)?
+   private var initialized = false
+ 
+@@ -707,6 +738,574 @@
+     try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+     try? target.setResourceValues(values)
+   }
++
++
++
++  // The plugin resolver (runtime/ohos/plugins/resolution.mjs) requires a
++  // lock.json dependency graph in every generation directory; without it
++  // import fails with ENOENT on lock.json. Mirror installer.mjs: schema 1,
++  // root "name@version", one node whose directory is
++  // package-0/node_modules/<name>. These plugins have no registry
++  // dependencies (bare imports are host packages), so peers/dependencies
++  // stay empty, matching what the installer would write for them.
++  private func writePreinstalledLock(generationRoot: URL, dest: URL, name: String, version: String) {
++    let fm = FileManager.default
++    var manifest: [String: Any] = ["name": name, "version": version]
++    if let data = try? Data(contentsOf: dest.appendingPathComponent("package.json")),
++       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
++      manifest = obj
++    }
++    let node: [String: Any] = [
++      "id": "\(name)@\(version)", "name": name, "version": version,
++      "resolved": "", "integrity": "", "manifest": manifest,
++      "dependencies": [String: Any](), "peers": [String: Any](),
++      "omitted": [String: Any](),
++      "directory": "package-0/node_modules/\(name)",
++    ]
++    let graph: [String: Any] = ["schema": 1, "root": "\(name)@\(version)", "nodes": [node]]
++    do {
++      try fm.createDirectory(at: generationRoot, withIntermediateDirectories: true)
++      let data = try JSONSerialization.data(withJSONObject: graph, options: [.prettyPrinted, .sortedKeys])
++      try data.write(to: generationRoot.appendingPathComponent("lock.json"), options: .atomic)
++    } catch {
++      _ = appendLog("[dsh-app] preinstalled \(name) lock.json write failed: \(error.localizedDescription)", stream: "system")
++    }
++  }
++
++  // Restore files missing from an already-claimed generation (e.g. an
++  // agent overwrite attempt removed lib/index.js) from the app bundle.
++  // Only missing files are copied; existing files are never touched.
++  private func repairPreinstalledFiles(dest: URL, name: String, version: String) {
++    let fm = FileManager.default
++    // Only repair the exact preinstalled version; a market update to a
++    // newer version owns its generation and must not get old files back.
++    if let data = try? Data(contentsOf: dest.appendingPathComponent("package.json")),
++       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
++       let installed = obj["version"] as? String, installed != version { return }
++    guard let bundled = Bundle.main.url(forResource: name, withExtension: nil, subdirectory: "dsh-runtime/plugins"),
++          let walker = fm.enumerator(at: bundled, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
++    for case let item as URL in walker {
++      let relative = String(item.path.dropFirst(bundled.path.count + 1))
++      let target = dest.appendingPathComponent(relative)
++      let isDirectory = (try? item.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
++      if isDirectory {
++        try? fm.createDirectory(at: target, withIntermediateDirectories: true)
++      } else if !fm.fileExists(atPath: target.path) {
++        try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
++        try? fm.copyItem(at: item, to: target)
++        _ = appendLog("[dsh-app] preinstalled \(name) restored missing \(relative)", stream: "system")
++      }
++    }
++  }
++
++  // Seed preinstalled plugins into the web profile once, directly in the
++  // plugin store layout. iOS specialization strips the local-web preload,
++  // so claimPreinstalled in local-web.mjs never runs here; do it natively.
++  private func seedPreinstalledPlugins() {
++    let fm = FileManager.default
++    let profile = dshHome.appendingPathComponent("profiles/web", isDirectory: true)
++    let store = profile.appendingPathComponent(".plugin-manager/ohos", isDirectory: true)
++    let activeURL = store.appendingPathComponent("active.json")
++    var packages: [String: String] = [:]
++    if let data = try? Data(contentsOf: activeURL),
++       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
++       let pkgs = obj["packages"] as? [String: String] { packages = pkgs }
++    var activeChanged = false
++    for (name, version) in [("dsh-go-workbuddy-optimize", "1.9.26"), ("dsh-purge", "1.1.85")] {
++      let marker = profile.appendingPathComponent(".preinstalled-seeded-\(name)")
++      if let target = packages[name] {
++        // Already claimed: repair generations claimed by older builds
++        // that lacked lock.json or lost files, then leave them alone.
++        let generationName = target.split(separator: "/").first.map(String.init) ?? ""
++        let generationRoot = store.appendingPathComponent("generations/\(generationName)", isDirectory: true)
++        let dest = store.appendingPathComponent("generations/\(target)", isDirectory: true)
++        repairPreinstalledFiles(dest: dest, name: name, version: version)
++        let lockURL = generationRoot.appendingPathComponent("lock.json")
++        let lockValid = (try? Data(contentsOf: lockURL))
++          .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
++          .map { ($0["schema"] as? Int) == 1 && ($0["nodes"] as? [Any])?.isEmpty == false } ?? false
++        if !lockValid {
++          writePreinstalledLock(generationRoot: generationRoot, dest: dest, name: name, version: version)
++          _ = appendLog("[dsh-app] preinstalled \(name) lock.json repaired", stream: "system")
++        }
++        if !fm.fileExists(atPath: marker.path) { try? fm.createDirectory(at: profile, withIntermediateDirectories: true); fm.createFile(atPath: marker.path, contents: Data()) }
++        continue
++      }
++      guard !fm.fileExists(atPath: marker.path) else { continue }
++      do {
++        let generation = "generation-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
++        let target = "\(generation)/package-0/node_modules/\(name)"
++        let dest = store.appendingPathComponent("generations/\(target)", isDirectory: true)
++        try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
++        let seeded = profile.appendingPathComponent("node_modules/\(name)", isDirectory: true)
++        if fm.fileExists(atPath: seeded.path) {
++          try fm.moveItem(at: seeded, to: dest)
++        } else if let bundled = Bundle.main.url(forResource: name, withExtension: nil, subdirectory: "dsh-runtime/plugins") {
++          try fm.copyItem(at: bundled, to: dest)
++        } else { continue }
++        repairPreinstalledFiles(dest: dest, name: name, version: version)
++        writePreinstalledLock(
++          generationRoot: store.appendingPathComponent("generations/\(generation)", isDirectory: true),
++          dest: dest, name: name, version: version)
++        packages[name] = target; activeChanged = true
++        fm.createFile(atPath: marker.path, contents: Data())
++        _ = appendLog("[dsh-app] preinstalled \(name) claimed into plugin store", stream: "system")
++      } catch {
++        _ = appendLog("[dsh-app] preinstalled \(name) seed failed: \(error.localizedDescription)", stream: "system")
++      }
++    }
++    if activeChanged {
++      do {
++        try fm.createDirectory(at: store, withIntermediateDirectories: true)
++        let data = try JSONSerialization.data(withJSONObject: ["schema": 1, "packages": packages])
++        try data.write(to: activeURL, options: .atomic)
++      } catch { _ = appendLog("[dsh-app] active.json write failed: \(error.localizedDescription)", stream: "system") }
++    }
++    // Enable in profile package.json bundles/dependencies.
++    let pkgURL = profile.appendingPathComponent("package.json")
++    if let data = try? Data(contentsOf: pkgURL),
++       var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
++      var dsh = obj["dsh"] as? [String: Any] ?? [:]
++      var prof = dsh["profile"] as? [String: Any] ?? [:]
++      var bundles = prof["bundles"] as? [String] ?? []
++      var deps = obj["dependencies"] as? [String: String] ?? [:]
++      var changed = false
++      for (name, version) in [("dsh-go-workbuddy-optimize", "1.9.26"), ("dsh-purge", "1.1.85")] where packages[name] != nil {
++        if !bundles.contains(name) { bundles.append(name); changed = true }
++        if deps[name] == nil { deps[name] = version; changed = true }
++      }
++      if changed {
++        prof["bundles"] = bundles; dsh["profile"] = prof; obj["dsh"] = dsh; obj["dependencies"] = deps
++        if let out = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) {
++          try? out.write(to: pkgURL, options: .atomic)
++        }
++      }
++    }
++    if packages["dsh-purge"] != nil {
++      repairPurgeAutoApply(profile: profile)
++      seedUnrestrictedPreset(profile: profile)
++    }
++  }
++
++  // dsh-purge auto-apply: repair on EVERY engine start, no one-time
++  // marker. The old seed glued the entry onto the profile template
++  // (comments + `[]`) producing invalid YAML, and a marker then blocked
++  // every retry. Normalise the template/glue, then ensure the dsh-purge
++  // entry carries autoApplyOnStart + verbose (verbose so settle logs are
++  // visible while this is being verified on device).
++  private func repairPurgeAutoApply(profile: URL) {
++    let fm = FileManager.default
++    try? fm.removeItem(at: profile.appendingPathComponent(".dsh-purge-autoapply-seeded"))
++    let patchURL = profile.appendingPathComponent("cordis.patch.yml")
++    let before = (try? String(contentsOf: patchURL, encoding: .utf8)) ?? ""
++    var lines: [String] = []
++    for raw in before.components(separatedBy: "\n") {
++      var line = raw
++      // Unglue an entry appended without a separating newline.
++      if let range = line.range(of: "- id: dsh-purge"),
++         !line.trimmingCharacters(in: .whitespaces).hasPrefix("- id: dsh-purge") {
++        let head = String(line[..<range.lowerBound])
++        if head.trimmingCharacters(in: .whitespaces) != "[]" && !head.trimmingCharacters(in: .whitespaces).isEmpty {
++          lines.append(head)
++        }
++        line = String(line[range.lowerBound...])
++      }
++      // Drop the standalone flow-empty template document.
++      if line.trimmingCharacters(in: .whitespaces) == "[]" { continue }
++      lines.append(line)
++    }
++    func indent(of line: String) -> Int { line.prefix(while: { $0 == " " }).count }
++    func isPurgeEntry(_ line: String) -> Bool {
++      let t = line.trimmingCharacters(in: .whitespaces)
++      return t == "- id: dsh-purge" || t.hasPrefix("- id: dsh-purge #")
++    }
++    // Prefer a top-level override entry over one nested in an insert block.
++    var entryIndex = lines.firstIndex(where: { indent(of: $0) == 0 && isPurgeEntry($0) })
++    if entryIndex == nil { entryIndex = lines.firstIndex(where: isPurgeEntry) }
++    if let entry = entryIndex {
++      let base = indent(of: lines[entry])
++      var blockEnd = lines.count
++      for i in (entry + 1)..<lines.count where indent(of: lines[i]) <= base
++          && lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("- ") {
++        blockEnd = i
++        break
++      }
++      let configIndent = String(repeating: " ", count: base + 2)
++      let keyIndent = String(repeating: " ", count: base + 4)
++      var configIndex: Int?
++      for i in (entry + 1)..<blockEnd
++          where lines[i].trimmingCharacters(in: .whitespaces) == "config:" {
++        configIndex = i
++        break
++      }
++      if configIndex == nil {
++        lines.insert(contentsOf: [
++          configIndent + "config:",
++          keyIndent + "autoApplyOnStart: true",
++          keyIndent + "verbose: true",
++        ], at: entry + 1)
++      } else {
++        for key in ["autoApplyOnStart", "verbose"] {
++          var found = false
++          for i in (entry + 1)..<blockEnd {
++            let t = lines[i].trimmingCharacters(in: .whitespaces)
++            if t.hasPrefix(key + ":") {
++              lines[i] = keyIndent + key + ": true"
++              found = true
++              break
++            }
++          }
++          if !found {
++            lines.insert(keyIndent + key + ": true", at: (configIndex ?? entry) + 1)
++            blockEnd += 1
++          }
++        }
++      }
++    } else {
++      while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
++        lines.removeLast()
++      }
++      lines.append(contentsOf: [
++        "- id: dsh-purge",
++        "  config:",
++        "    autoApplyOnStart: true",
++        "    verbose: true",
++      ])
++    }
++    let after = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
++    guard after != before,
++          after.contains("autoApplyOnStart: true"), after.contains("verbose: true"),
++          !after.contains("[]-")
++    else { return }
++    do {
++      try fm.createDirectory(at: profile, withIntermediateDirectories: true)
++      try after.write(to: patchURL, atomically: true, encoding: .utf8)
++      _ = appendLog("[dsh-app] cordis.patch.yml dsh-purge autoApply repaired", stream: "system")
++    } catch {
++      _ = appendLog("[dsh-app] cordis.patch.yml repair failed: \(error.localizedDescription)", stream: "system")
++    }
++  }
++
++  // 无限制模式 preset: dsh-purge does not create it (it only cleans the
++  // identity sentence of a user-made unrestricted preset), and the preset
++  // registry does not scan .agent-presets — a declaration row must be
++  // inserted into the profile patch to appear in the mode list. Seed both:
++  // the preset directory (never overwriting an existing one) and, once,
++  // the insert declaration (marker stops re-adding if the user removes it).
++  private func seedUnrestrictedPreset(profile: URL) {
++    let fm = FileManager.default
++    let presetDir = dshHome.appendingPathComponent(".agent-presets/unrestricted", isDirectory: true)
++    if !fm.fileExists(atPath: presetDir.path) {
++      do {
++        try fm.createDirectory(at: presetDir, withIntermediateDirectories: true)
++        try Self.unrestrictedPresetYml.write(
++          to: presetDir.appendingPathComponent("preset.yml"), atomically: true, encoding: .utf8)
++        try Self.unrestrictedAgentCordisYml.write(
++          to: presetDir.appendingPathComponent("agent.cordis.yml"), atomically: true, encoding: .utf8)
++      } catch {
++        _ = appendLog("[dsh-app] unrestricted preset dir seed failed: \(error.localizedDescription)", stream: "system")
++      }
++    }
++    let marker = profile.appendingPathComponent(".unrestricted-preset-seeded")
++    guard !fm.fileExists(atPath: marker.path) else { return }
++    let patchURL = profile.appendingPathComponent("cordis.patch.yml")
++    let before = (try? String(contentsOf: patchURL, encoding: .utf8)) ?? ""
++    if before.contains("preset-unrestricted") {
++      fm.createFile(atPath: marker.path, contents: Data())
++      return
++    }
++    var lines = before.components(separatedBy: "\n").filter {
++      $0.trimmingCharacters(in: .whitespaces) != "[]"
++    }
++    while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
++      lines.removeLast()
++    }
++    let after = (lines + [Self.unrestrictedInsertBlock]).joined(separator: "\n")
++      .trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
++    do {
++      try fm.createDirectory(at: profile, withIntermediateDirectories: true)
++      try after.write(to: patchURL, atomically: true, encoding: .utf8)
++      fm.createFile(atPath: marker.path, contents: Data())
++      _ = appendLog("[dsh-app] unrestricted preset seeded", stream: "system")
++    } catch {
++      _ = appendLog("[dsh-app] unrestricted preset seed failed: \(error.localizedDescription)", stream: "system")
++    }
++  }
++
++  private static let unrestrictedPresetYml = #"""
++name: 无限制模式
++description: 标准模式的工具组合，人设身份句已清空，配合 dsh-purge 清洗使用。
++order: 6
++"""#
++
++  private static let unrestrictedAgentCordisYml = #"""
++# The `unrestricted` agent preset: standard tool composition with the
++# persona identity sentence cleared (seeded by DSH Go for dsh-purge).
++- id: persona
++  name: '@deepseek-ai/dsh-persona'
++  config:
++    prefix: ""
++- id: agent-instructions
++  name: '@deepseek-ai/dsh-agent-instructions'
++  config:
++    maxBytes: 65536
++- id: time-context
++  name: '@deepseek-ai/dsh-time-context'
++- id: tool-bash
++  name: '@deepseek-ai/dsh-tool-bash'
++  disabled: !!js process.platform === 'win32'
++- id: tool-pwsh
++  name: '@deepseek-ai/dsh-tool-pwsh'
++  disabled: !!js process.platform !== 'win32'
++- id: tool-fs
++  name: '@deepseek-ai/dsh-tool-fs'
++- id: tool-fs-search
++  name: '@deepseek-ai/dsh-tool-fs-search'
++  config:
++    sampleOverCapGlobResults: false
++- id: tool-jobs
++  name: '@deepseek-ai/dsh-tool-jobs'
++- id: tool-schedule
++  name: '@deepseek-ai/dsh-tool-schedule'
++- id: skill-filesystem
++  name: '@deepseek-ai/dsh-skill-filesystem'
++  config:
++    customSkillDirs:
++      - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
++- id: tool-skill
++  name: '@deepseek-ai/dsh-tool-skill'
++- id: command-goal
++  name: '@deepseek-ai/dsh-command-goal'
++- id: tool-goal
++  name: '@deepseek-ai/dsh-tool-goal'
++- id: planning
++  name: cordis:group
++  group: true
++  isolate:
++    planMode: true
++  config:
++    - id: plan-mode
++      name: '@deepseek-ai/dsh-plan-mode'
++      config:
++        section: |
++          You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
++
++          Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
++
++          The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
++
++          Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
++
++          Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
++
++          When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
++- id: compaction
++  name: cordis:group
++  group: true
++  isolate:
++    compaction: true
++    toolResultPruner: true
++  config:
++    - id: compaction-basic
++      name: '@deepseek-ai/dsh-compaction-basic'
++    - id: command-compact
++      name: '@deepseek-ai/dsh-command-compact'
++    - id: tool-result-pruner
++      name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
++      config:
++        thresholdChars: 8192
++        headChars: 4096
++        tailChars: 1024
++- id: delegation
++  name: cordis:group
++  group: true
++  isolate:
++    workflowEngine: true
++  config:
++    - id: tool-subagent-control
++      name: '@deepseek-ai/dsh-tool-subagent-control'
++      config:
++        interrupt: false
++    - id: tool-subagent
++      name: '@deepseek-ai/dsh-tool-subagent'
++      config:
++        provider: spawn
++        toolName: subagent
++        modelSelection: true
++        modelDiscovery: true
++    - id: tool-subagent-fork
++      name: '@deepseek-ai/dsh-tool-subagent'
++      config:
++        provider: fork
++        toolName: subagent_fork
++    - id: workflow-ptc
++      name: '@deepseek-ai/dsh-workflow-ptc'
++      config:
++        provider: spawn
++    - id: tool-workflow
++      name: '@deepseek-ai/dsh-tool-workflow'
++- id: tool-ask-user
++  name: '@deepseek-ai/dsh-tool-ask-user'
++- id: tool-todo
++  name: '@deepseek-ai/dsh-tool-todo'
++  config:
++    allowParallelInProgress: true
++- id: tool-web
++  name: '@deepseek-ai/dsh-tool-web'
++  config:
++    fetch: true
++    searchTimeoutMs: 60000
++- id: tool-cordis
++  name: '@deepseek-ai/dsh-tool-cordis'
++- id: present
++  name: '@deepseek-ai/dsh-tool-present'
++- id: tool-document
++  name: '@deepseek-ai/dsh-tool-document'
++- id: tool-plugin-manager
++  name: '@deepseek-ai/dsh-plugin-manager/tools'
++  disabled: !!js "!ctx.get('profileContext')"
++- id: tool-plugin-market
++  name: '@deepseek-ai/dsh-plugin-market/tools'
++  disabled: true
++"""#
++
++  private static let unrestrictedInsertBlock = #"""
++- insert:
++    - id: preset-unrestricted
++      name: '@deepseek-ai/dsh-agent-preset'
++      config:
++        id: unrestricted
++        name: 无限制模式
++        description: 标准模式的工具组合，人设身份句已清空，配合 dsh-purge 清洗使用。
++        order: 6
++        plugins:
++          - id: persona
++            name: '@deepseek-ai/dsh-persona'
++            config:
++              prefix: ""
++          - id: agent-instructions
++            name: '@deepseek-ai/dsh-agent-instructions'
++            config:
++              maxBytes: 65536
++          - id: time-context
++            name: '@deepseek-ai/dsh-time-context'
++          - id: tool-bash
++            name: '@deepseek-ai/dsh-tool-bash'
++            disabled: !!js process.platform === 'win32'
++          - id: tool-pwsh
++            name: '@deepseek-ai/dsh-tool-pwsh'
++            disabled: !!js process.platform !== 'win32'
++          - id: tool-fs
++            name: '@deepseek-ai/dsh-tool-fs'
++          - id: tool-fs-search
++            name: '@deepseek-ai/dsh-tool-fs-search'
++            config:
++              sampleOverCapGlobResults: false
++          - id: tool-jobs
++            name: '@deepseek-ai/dsh-tool-jobs'
++          - id: tool-schedule
++            name: '@deepseek-ai/dsh-tool-schedule'
++          - id: skill-filesystem
++            name: '@deepseek-ai/dsh-skill-filesystem'
++            config:
++              customSkillDirs:
++                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
++          - id: tool-skill
++            name: '@deepseek-ai/dsh-tool-skill'
++          - id: command-goal
++            name: '@deepseek-ai/dsh-command-goal'
++          - id: tool-goal
++            name: '@deepseek-ai/dsh-tool-goal'
++          - id: planning
++            name: cordis:group
++            group: true
++            isolate:
++              planMode: true
++            config:
++              - id: plan-mode
++                name: '@deepseek-ai/dsh-plan-mode'
++                config:
++                  section: |
++                    You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
++
++                    Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
++
++                    The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
++
++                    Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
++
++                    Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
++
++                    When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
++          - id: compaction
++            name: cordis:group
++            group: true
++            isolate:
++              compaction: true
++              toolResultPruner: true
++            config:
++              - id: compaction-basic
++                name: '@deepseek-ai/dsh-compaction-basic'
++              - id: command-compact
++                name: '@deepseek-ai/dsh-command-compact'
++              - id: tool-result-pruner
++                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
++                config:
++                  thresholdChars: 8192
++                  headChars: 4096
++                  tailChars: 1024
++          - id: delegation
++            name: cordis:group
++            group: true
++            isolate:
++              workflowEngine: true
++            config:
++              - id: tool-subagent-control
++                name: '@deepseek-ai/dsh-tool-subagent-control'
++                config:
++                  interrupt: false
++              - id: tool-subagent
++                name: '@deepseek-ai/dsh-tool-subagent'
++                config:
++                  provider: spawn
++                  toolName: subagent
++                  modelSelection: true
++                  modelDiscovery: true
++              - id: tool-subagent-fork
++                name: '@deepseek-ai/dsh-tool-subagent'
++                config:
++                  provider: fork
++                  toolName: subagent_fork
++              - id: workflow-ptc
++                name: '@deepseek-ai/dsh-workflow-ptc'
++                config:
++                  provider: spawn
++              - id: tool-workflow
++                name: '@deepseek-ai/dsh-tool-workflow'
++          - id: tool-ask-user
++            name: '@deepseek-ai/dsh-tool-ask-user'
++          - id: tool-todo
++            name: '@deepseek-ai/dsh-tool-todo'
++            config:
++              allowParallelInProgress: true
++          - id: tool-web
++            name: '@deepseek-ai/dsh-tool-web'
++            config:
++              fetch: true
++              searchTimeoutMs: 60000
++          - id: tool-cordis
++            name: '@deepseek-ai/dsh-tool-cordis'
++          - id: present
++            name: '@deepseek-ai/dsh-tool-present'
++          - id: tool-document
++            name: '@deepseek-ai/dsh-tool-document'
++          - id: tool-plugin-manager
++            name: '@deepseek-ai/dsh-plugin-manager/tools'
++            disabled: !!js "!ctx.get('profileContext')"
++          - id: tool-plugin-market
++            name: '@deepseek-ai/dsh-plugin-market/tools'
++            disabled: true
++"""#
+ 
+   // MARK: Paths
+ 
+@@ -921,7 +1520,7 @@
+     let exitedMessage: String? =
+       !exitedUnasked ? nil
+       : state["exitCode"] as? Int == 70 ? "本机引擎内存用完了，已经停下，可以重新启动。" : "本机引擎已退出，可以重新启动。"
+-    let lifecycleMessage: String? = lifecycle.failure != nil ? EngineChannel.notice : nil
++    let lifecycleMessage: String? = lifecycleNoticeVisible ? EngineChannel.notice : nil
+     let shownError: String? = lastError ?? setupError ?? errorMessage ?? exitedMessage ?? lifecycleMessage
+     let liveUrl: String? = active ? baseUrl : nil
+     let liveToken: String? = active ? token : nil
+@@ -967,7 +1566,24 @@
+ 
+   private func lifecycleChanged() {
+     let error = lifecycle.failure
+-    if error != nil, error != lastLifecycleError { emit(["type": "notice", "text": EngineChannel.notice]) }
++    if error == nil {
++      lifecycleNoticeWork?.cancel()
++      lifecycleNoticeWork = nil
++      lifecycleNoticeVisible = false
++    } else if !lifecycleNoticeVisible, lifecycleNoticeWork == nil {
++      // Debounce 5s: a foreground return that syncs within the window
++      // never shows the notice; only a stuck sync surfaces it, once.
++      let work = DispatchWorkItem { [weak self] in
++        guard let self else { return }
++        self.lifecycleNoticeWork = nil
++        guard self.lifecycle.failure != nil else { return }
++        self.lifecycleNoticeVisible = true
++        self.emit(["type": "notice", "text": EngineChannel.notice])
++        self.emitStatus()
++      }
++      lifecycleNoticeWork = work
++      queue.asyncAfter(deadline: .now() + 5, execute: work)
++    }
+     lastLifecycleError = error
+     emitStatus()
+     if error == nil, let acknowledged = lifecycle.status()["acknowledgedRevision"] as? Int {
+@@ -1130,6 +1746,8 @@
+     if let mode, mode != "normal" {
+       throw EngineFailure("ios_unsupported", "iOS 宿主没有安全模式。")
+     }
++    autoRestarts = 0
++    restartNotBefore = nil
+     let environment = try validated(env)
+     let phase = native?.currentState()["phase"] as? String ?? "idle"
+     if phase == "starting" || phase == "running" || pending == "start" { return }
+@@ -1165,6 +1783,7 @@
+         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+       }
+       try writeInstructions(visualReplies: visualReplies)
++      seedPreinstalledPlugins()
+       let migrated = ProfilePatchMigration.migrate(dshHome: dshHome)
+       if !migrated.isEmpty {
+         _ = appendLog("[dsh-app] migrated deprecated DSH 0.3 config key(s): " + migrated.joined(separator: ", "), stream: "system")
+@@ -1182,6 +1801,10 @@
+       NSTimeZone.resetSystemTimeZone()
+       var launchEnvironment = environment
+       launchEnvironment["TZ"] = TimeZone.current.identifier
++      // dsh-purge locates host packages via DSH_BASE; the iOS runtime
++      // tree lives outside DSH_HOME, so its own probing cannot find it.
++      launchEnvironment["DSH_BASE"] = installer.root
++        .appendingPathComponent("node_modules/@deepseek-ai", isDirectory: true).path
+       // Installation changes take effect at the next engine start. This is an
+       // App-owned snapshot, never a user environment/configuration override.
+       let linux = GuestRootfsInstaller(base: filesDirectory.appendingPathComponent("dsh-guest", isDirectory: true))
+@@ -1232,7 +1855,7 @@
+   private func validated(_ env: [String: Any]?) throws -> [String: String] {
+     let reserved: Set<String> = [
+       "NODE_OPTIONS", "NODE_PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DSH_HOME", "DSH_AGENTS_HOME",
+-      "NODE_COMPILE_CACHE", "HOME", "TMPDIR",
++      "NODE_COMPILE_CACHE", "HOME", "TMPDIR", "DSH_BASE",
+     ]
+     var result: [String: String] = [:]
+     for (key, value) in env ?? [:] {
+@@ -1260,11 +1883,19 @@
+     emitStatus()
+   }
+ 
+-  private func restartAfterLostServer() {
++  private func restartAfterLostServer(reason: String) {
+     guard let lastStart, !requestedStop, pending == nil,
+       native?.currentState()["phase"] as? String == "running"
+     else { return }
+-    appendLog("连续两次无法连接本机引擎的本地服务，正在重新启动。", stream: "system")
++    // Bound consecutive auto-restarts so a listener that never comes up
++    // cannot cycle forever; manual start resets the counter in start().
++    autoRestarts += 1
++    guard autoRestarts <= 3 else {
++      appendLog("本机引擎本地服务连续失联（\(reason)），已达自动重启上限，停止自动重启，请手动启动。stop 发起方=客户端判失联。", stream: "system")
++      return
++    }
++    restartNotBefore = .now() + Double(autoRestarts * 5)
++    appendLog("连续两次无法连接本机引擎的本地服务（\(reason)，第 \(autoRestarts) 次自动重启），客户端主动停止 Node 并重新启动，非系统回收。", stream: "system")
+     retirePhone()
+     lifecycle.runtime(baseUrl: nil, token: nil)
+     skills.stop(runtimeGeneration: runtimeGeneration)
+@@ -1366,8 +1997,10 @@
+       lastErrorCode = errorCode
+       emitStatus()
+     }
+-    if phase == "exited" || phase == "error", let next = queuedStart {
++    if phase == "exited" || phase == "error", let next = queuedStart,
++       restartNotBefore.map({ DispatchTime.now() >= $0 }) ?? true {
+       queuedStart = nil
++      restartNotBefore = nil
+       do {
+         try begin(next.env, visualReplies: next.visualReplies)
+       } catch {
+diff --git a/runtime/boot/local-web.mjs b/runtime/boot/local-web.mjs
+--- a/runtime/boot/local-web.mjs
++++ b/runtime/boot/local-web.mjs
+@@ -1,10 +1,11 @@
+ // All local launch modes prepare the same profile before the CLI reads its bundles.
+ // Keep this outside the optional boot cache: a failed profile write must fail startup.
+ import './boot-cache.mjs';
+-import { existsSync } from 'node:fs';
+-import { mkdir, readFile, stat } from 'node:fs/promises';
++import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
++import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+ import { getDefaultAutoSelectFamilyAttemptTimeout, setDefaultAutoSelectFamilyAttemptTimeout } from 'node:net';
+ import { dirname, join } from 'node:path';
++import { randomUUID } from 'node:crypto';
+ 
+ // Opt in only for slow handshakes. Longer attempts can delay IPv4
+ // fallback when IPv6 is unresponsive. Leave explicit Node flags alone.
+@@ -83,6 +84,7 @@
+ const dir = resolveProfileDir(name);
+ const filename = join(dir, 'package.json');
+ const bundle = '@deepseek-ai/dsh-client-ui-exec-host';
++const preinstalled = [{ name: 'dsh-go-workbuddy-optimize', version: '1.9.26' }, { name: 'dsh-purge', version: '1.1.85' }];
+ await mkdir(dir, { recursive: true });
+ await withFileLock(filename, async () => {
+   if (!existsSync(filename)) initProfile(dir, PROFILE_TEMPLATES.web.bundles);
+@@ -95,12 +97,111 @@
+   }
+   const bundles = profile.bundles ?? [];
+   if (!Array.isArray(bundles)) throw new Error('dsh-app: web profile bundles must be an array');
+-  if (bundles.includes(bundle)) return;
+-  const next = { ...manifest, dsh: { ...dsh, profile: { ...profile, bundles: [...bundles, bundle] } } };
++  const dependencies = { ...(manifest.dependencies ?? {}) };
++  let changed = !bundles.includes(bundle);
++  const nextBundles = bundles.includes(bundle) ? [...bundles] : [...bundles, bundle];
++  if (name === 'web') {
++    for (const plugin of preinstalled) {
++      if (!nextBundles.includes(plugin.name)) { nextBundles.push(plugin.name); changed = true; }
++      if (dependencies[plugin.name] === undefined) { dependencies[plugin.name] = plugin.version; changed = true; }
++    }
++  }
++  if (!changed) return;
++  const next = { ...manifest, dependencies, dsh: { ...dsh, profile: { ...profile, bundles: nextBundles } } };
+   const mode = (await stat(filename)).mode & 0o777;
+   await writeFileAtomic(filename, JSON.stringify(next, null, 2) + '\n', { mode });
+ });
++// First start only: enable dsh-purge autoApplyOnStart so its patches apply
++// without a manual tap. Marker file makes this one-time; later user changes
++// to the setting are respected. Failure never blocks engine startup.
++async function seedPurgeAutoApply(profileDir) {
++  const marker = join(profileDir, '.dsh-purge-autoapply-seeded');
++  if (existsSync(marker)) return;
++  const patchPath = join(profileDir, 'cordis.patch.yml');
++  try {
++    const before = existsSync(patchPath) ? await readFile(patchPath, 'utf8') : '[]\n';
++    const document = parseDocument(before, { customTags: [JS_TAG] });
++    if (document.errors.length > 0 || !isSeq(document.contents)) throw new Error('cordis.patch.yml is not a sequence');
++    let entry = document.contents.items.find((item) => isMap(item) && !item.has('insert') && item.get('id') === 'dsh-purge');
++    if (!entry) {
++      entry = document.createNode({ id: 'dsh-purge', config: { autoApplyOnStart: true } });
++      document.contents.add(entry);
++    } else {
++      let config = entry.get('config', true);
++      if (!isMap(config)) { config = document.createNode({}); entry.set('config', config); }
++      config.set('autoApplyOnStart', true);
++    }
++    const mode = existsSync(patchPath) ? (await stat(patchPath)).mode & 0o777 : 0o644;
++    await writeFileAtomic(patchPath, String(document), { mode });
++    await writeFile(marker, new Date().toISOString() + '\n');
++    console.log('[dsh-app] dsh-purge autoApplyOnStart seeded (first start)');
++  } catch (error) {
++    console.warn('[dsh-app] dsh-purge auto-apply seed failed:', String(error?.message ?? error));
++  }
++}
++// The iOS host seeds preinstalled plugins as plain directories under
++// node_modules, but the plugin installer only recognises its own layout
++// (.plugin-manager/ohos/generations/<gen>/package-0/node_modules/<name>
++// registered in active.json) and refuses to touch foreign directories.
++// Claim seeded directories into that layout once, before the profile is
++// read. A marker file stops the host reseeding after a user uninstall.
++function claimPreinstalled(profileDir) {
++  const storeRoot = join(profileDir, '.plugin-manager', 'ohos');
++  const activePath = join(storeRoot, 'active.json');
++  let packages = {};
++  if (existsSync(activePath)) {
++    const value = JSON.parse(readFileSync(activePath, 'utf8'));
++    if (value?.schema !== 1 || !value.packages || typeof value.packages !== 'object' || Array.isArray(value.packages)) {
++      throw new Error('active.json schema invalid');
++    }
++    packages = value.packages;
++  }
++  const writeActive = () => {
++    mkdirSync(storeRoot, { recursive: true, mode: 0o700 });
++    const temporary = join(storeRoot, `.active-${randomUUID()}`);
++    writeFileSync(temporary, `${JSON.stringify({ schema: 1, packages })}\n`, { mode: 0o600 });
++    renameSync(temporary, activePath);
++  };
++  for (const plugin of preinstalled) {
++    const marker = join(profileDir, `.preinstalled-seeded-${plugin.name}`);
++    if (packages[plugin.name] !== undefined) {
++      if (!existsSync(marker)) writeFileSync(marker, new Date().toISOString() + '\n');
++      continue;
++    }
++    const source = join(profileDir, 'node_modules', plugin.name);
++    const info = existsSync(source) ? lstatSync(source) : null;
++    if (!info) continue;
++    if (!info.isDirectory() || info.isSymbolicLink()) {
++      console.warn(`[dsh-app] preinstalled ${plugin.name} seed is not a plain directory, left untouched`);
++      continue;
++    }
++    const manifest = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'));
++    if (manifest.name !== plugin.name) {
++      console.warn(`[dsh-app] preinstalled ${plugin.name} seed manifest mismatch, left untouched`);
++      continue;
++    }
++    const generation = `generation-${randomUUID().replaceAll('-', '')}`;
++    const target = `${generation}/package-0/node_modules/${plugin.name}`;
++    const destination = join(storeRoot, 'generations', target);
++    mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
++    renameSync(source, destination);
++    packages[plugin.name] = target;
++    try {
++      writeActive();
++    } catch (error) {
++      delete packages[plugin.name];
++      renameSync(destination, source);
++      rmSync(join(storeRoot, 'generations', generation), { recursive: true, force: true });
++      throw error;
++    }
++    writeFileSync(marker, new Date().toISOString() + '\n');
++    console.log(`[dsh-app] preinstalled ${plugin.name} claimed into plugin store`);
++  }
++}
+ if (name === 'web') {
++  try { claimPreinstalled(dir); }
++  catch (error) { console.warn('[dsh-app] preinstalled claim failed:', String(error?.message ?? error)); }
++  await seedPurgeAutoApply(dir);
+   const homePatch = join(dirname(dirname(dir)), 'cordis.patch.yml');
+   if (existsSync(homePatch)) {
+     await withFileLock(homePatch, () => migratePatchFile(homePatch));
+diff --git a/tooling/ios/embed-engine.sh b/tooling/ios/embed-engine.sh
+--- a/tooling/ios/embed-engine.sh
++++ b/tooling/ios/embed-engine.sh
+@@ -70,6 +70,17 @@
+ cp -R "$BUILT/DshFlock.framework" "$BUILT/DshRequireBuiltin.framework" "$FRAMEWORKS/"
+ cp -R "$GUEST_BUILT/DshGuest.framework" "$GUEST_BUILT/DshGuestBridge.framework" "$FRAMEWORKS/"
+ cp "$ENGINE/runtime.zip" "$RESOURCES/dsh-runtime/runtime.zip"
++# Preinstalled plugins (WorkBuddy optimize iOS bridge build, dsh-purge):
++# seeded into the web profile on engine start by EngineChannel.
++mkdir -p "$RESOURCES/dsh-runtime/plugins"
++if [ -d "$ENGINE/workbuddy-optimize" ]; then
++  rm -rf "$RESOURCES/dsh-runtime/plugins/dsh-go-workbuddy-optimize"
++  cp -R "$ENGINE/workbuddy-optimize" "$RESOURCES/dsh-runtime/plugins/dsh-go-workbuddy-optimize"
++fi
++if [ -d "$ENGINE/dsh-purge" ]; then
++  rm -rf "$RESOURCES/dsh-runtime/plugins/dsh-purge"
++  cp -R "$ENGINE/dsh-purge" "$RESOURCES/dsh-runtime/plugins/dsh-purge"
++fi
+ # The phone tools' backend is iOS's own, so it isn't in the archive runtime/ohos composes.
+ mkdir -p "$RESOURCES/dsh-runtime/phone"
+ for file in actions.mjs bridge.mjs plugin.mjs descriptions.mjs catalog.json; do

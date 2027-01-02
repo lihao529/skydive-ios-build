@@ -1,4 +1,4 @@
-# DSH Go v2.3.3 + grace fix + embedded local engine, unsigned IPA.
+# DSH Go v2.4.0 + grace fix + embedded local engine, unsigned IPA.
 # Follows upstream ios-compile.yml engine job archive_only path:
 # prepare-engine.sh (NodeMobile + runtime.zip), iSH guest addon for
 # iphoneos, then check-archive.sh which verifies engine frameworks
@@ -10,7 +10,7 @@
 # with the locked composition/patches, so do not bump it here.
 workflows:
   dsh-go-ios:
-    name: DSH Go iOS unsigned (v2.3.3 + grace fix + engine)
+    name: DSH Go iOS unsigned (v2.4.0 + grace fix + engine)
     max_build_duration: 120
     instance_type: mac_mini_m2
     environment:
@@ -19,14 +19,14 @@ workflows:
       vars:
         RUNNER_TEMP: /tmp/dsh-runner-temp
     scripts:
-      - name: Clone upstream v2.3.3 and apply grace patch
+      - name: Clone upstream v2.4.0 and apply grace patch
         script: |
           mkdir -p "$RUNNER_TEMP"
           for i in 1 2 3; do
-            git clone --depth 1 --branch v2.3.3 https://github.com/ccch1mneyyy/dsh-Go.git upstream && break || sleep 15
+            git clone --depth 1 --branch v2.4.0 https://github.com/ccch1mneyyy/dsh-Go.git upstream && break || sleep 15
           done
-          git -C upstream apply --check ../engine-first-sync-grace-v2.3.3.patch
-          git -C upstream apply ../engine-first-sync-grace-v2.3.3.patch
+          git -C upstream apply --check ../engine-first-sync-grace-v2.4.0.patch
+          git -C upstream apply ../engine-first-sync-grace-v2.4.0.patch
           git -C upstream diff --stat
           grep -E '"dshVersion"|"nodeVersion"' upstream/runtime/ohos/package/composition.json
       - name: Install Rust toolchain (retry download)
@@ -104,21 +104,24 @@ workflows:
       - name: Verify IPA contains engine and package
         script: |
           mkdir -p artifacts
-          cp "$RUNNER_TEMP/DSH-Go-unsigned.ipa" artifacts/DSH-Go-2.3.3-grace-engine-unsigned.ipa
+          cp "$RUNNER_TEMP/DSH-Go-unsigned.ipa" artifacts/DSH-Go-2.4.0-grace-engine-unsigned.ipa
           cd artifacts
           for name in DshNodeHost DshFlock DshRequireBuiltin DshGuest DshGuestBridge; do
-            unzip -l DSH-Go-2.3.3-grace-engine-unsigned.ipa | grep -q "Frameworks/$name.framework/$name" || { echo "MISSING $name in IPA"; exit 1; }
+            unzip -l DSH-Go-2.4.0-grace-engine-unsigned.ipa | grep -q "Frameworks/$name.framework/$name" || { echo "MISSING $name in IPA"; exit 1; }
           done
-          unzip -l DSH-Go-2.3.3-grace-engine-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-go-workbuddy-optimize/lib/index.js" || { echo "MISSING preinstalled plugin in IPA"; exit 1; }
-          unzip -l DSH-Go-2.3.3-grace-engine-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-go-workbuddy-optimize/bridge/bridge.mjs" || { echo "MISSING plugin bridge in IPA"; exit 1; }
-          unzip -l DSH-Go-2.3.3-grace-engine-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-purge/lib/index.js" || { echo "MISSING dsh-purge in IPA"; exit 1; }
-          unzip -l DSH-Go-2.3.3-grace-engine-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-purge/package.json" || { echo "MISSING dsh-purge package.json in IPA"; exit 1; }
-          unzip -p DSH-Go-2.3.3-grace-engine-unsigned.ipa "Payload/Runner.app/Runner" | strings | grep -q "lock.json repaired" || { echo "MISSING lock.json repair in Runner binary"; exit 1; }
-          unzip -p DSH-Go-2.3.3-grace-engine-unsigned.ipa "Payload/Runner.app/Runner" | strings | grep -q "unrestricted preset seeded" || { echo "MISSING unrestricted preset seed in Runner binary"; exit 1; }
-          unzip -p DSH-Go-2.3.3-grace-engine-unsigned.ipa "Payload/Runner.app/Runner" | strings | grep -q "DSH_BASE" || { echo "MISSING DSH_BASE in Runner binary"; exit 1; }
-          size=$(stat -f%z DSH-Go-2.3.3-grace-engine-unsigned.ipa)
+          unzip -l DSH-Go-2.4.0-grace-engine-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-go-workbuddy-optimize/lib/index.js" || { echo "MISSING preinstalled plugin in IPA"; exit 1; }
+          unzip -l DSH-Go-2.4.0-grace-engine-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-go-workbuddy-optimize/bridge/bridge.mjs" || { echo "MISSING plugin bridge in IPA"; exit 1; }
+          unzip -l DSH-Go-2.4.0-grace-engine-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-purge/lib/index.js" || { echo "MISSING dsh-purge in IPA"; exit 1; }
+          unzip -l DSH-Go-2.4.0-grace-engine-unsigned.ipa | grep -q "dsh-runtime/plugins/dsh-purge/package.json" || { echo "MISSING dsh-purge package.json in IPA"; exit 1; }
+          unzip -p DSH-Go-2.4.0-grace-engine-unsigned.ipa "Payload/Runner.app/Runner" > /tmp/runner.bin
+          strings /tmp/runner.bin > /tmp/runner.strings
+          grep -q "lock.json repaired" /tmp/runner.strings || { echo "MISSING lock.json repair in Runner binary"; exit 1; }
+          grep -q "unrestricted preset seeded" /tmp/runner.strings || { echo "MISSING unrestricted preset seed in Runner binary"; exit 1; }
+          grep -q "DSH_BASE" /tmp/runner.strings || { echo "MISSING DSH_BASE in Runner binary"; exit 1; }
+          grep -q "seedPreinstalledPlugins\|preinstalled.*claimed into plugin store" /tmp/runner.strings || { echo "MISSING preinstalled claim in Runner binary"; exit 1; }
+          size=$(stat -f%z DSH-Go-2.4.0-grace-engine-unsigned.ipa)
           echo "IPA size: $size bytes"
-          test "$size" -gt 100000000 || { echo "IPA too small, engine missing"; exit 1; }
+          test "$size" -gt 140000000 || { echo "IPA too small, engine missing"; exit 1; }
           ls -lh
     artifacts:
       - artifacts/*.ipa
