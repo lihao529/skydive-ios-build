@@ -125,6 +125,7 @@ workflows:
           test -f app/ios/Engine/dsh-purge-community/lib/index.js
           grep -q "seedPreinstalledPlugins" app/ios/Runner/EngineChannel.swift
           grep -q "lock.json repaired" app/ios/Runner/EngineChannel.swift
+          grep -q "mirrorPurgeIntoProfileNodeModules" app/ios/Runner/EngineChannel.swift
           bash tooling/ios/check-archive.sh
           test -s "$RUNNER_TEMP/DSH-Go-unsigned.ipa"
           # Xcode embed phase silently skipped plugin copy in build #10
@@ -165,6 +166,7 @@ workflows:
           grep -q "unrestricted preset seeded" /tmp/runner.strings || { echo "MISSING unrestricted preset seed in Runner binary"; exit 1; }
           grep -q "DSH_BASE" /tmp/runner.strings || { echo "MISSING DSH_BASE in Runner binary"; exit 1; }
           grep -q "claimed into plugin store" /tmp/runner.strings || { echo "MISSING preinstalled claim in Runner binary"; exit 1; }
+          grep -q "mirrored into profile node_modules" /tmp/runner.strings || { echo "MISSING purge profile mirror in Runner binary"; exit 1; }
           size=$(stat -f%z DSH-Go-2.4.0-purge-community-unsigned.ipa)
           echo "IPA size: $size bytes"
           test "$size" -gt 140000000 || { echo "IPA too small, engine missing"; exit 1; }

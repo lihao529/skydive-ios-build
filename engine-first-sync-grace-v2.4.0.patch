@@ -132,7 +132,7 @@ diff --git a/app/ios/Runner/EngineChannel.swift b/app/ios/Runner/EngineChannel.s
    private var lastStart: (env: [String: String], visualReplies: Bool)?
    private var initialized = false
  
-@@ -707,6 +738,641 @@
+@@ -707,6 +738,685 @@
      try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
      try? target.setResourceValues(values)
    }
@@ -193,6 +193,49 @@ diff --git a/app/ios/Runner/EngineChannel.swift b/app/ios/Runner/EngineChannel.s
 +        try? fm.copyItem(at: item, to: target)
 +        _ = appendLog("[dsh-app] preinstalled \(name) restored missing \(relative)", stream: "system")
 +      }
++    }
++  }
++
++  // dsh-purge-community locates its own install at the conventional
++  // profiles/web/node_modules/<name> path and verifies its version from
++  // package.json there before applying patches. On device the plugin
++  // loaded from the generation store but patch apply stopped with
++  // ENOENT on that path. Mirror a copy back on every start while the
++  // plugin is claimed; the generation copy stays manager-owned.
++  private func mirrorPurgeIntoProfileNodeModules(profile: URL, store: URL, packages: [String: String]) {
++    let name = "dsh-purge-community"
++    let version = "1.9.18"
++    let fm = FileManager.default
++    let mirror = profile.appendingPathComponent("node_modules/\(name)", isDirectory: true)
++    guard let target = packages[name] else {
++      // Uninstalled after our seed: drop the stale mirror so the
++      // plugin cannot resurrect from node_modules alone.
++      let marker = profile.appendingPathComponent(".preinstalled-seeded-\(name)")
++      if fm.fileExists(atPath: marker.path),
++         fm.fileExists(atPath: mirror.appendingPathComponent("package.json").path) {
++        try? fm.removeItem(at: mirror)
++      }
++      return
++    }
++    let mirrorVersion = (try? Data(contentsOf: mirror.appendingPathComponent("package.json")))
++      .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
++      .flatMap { $0["version"] as? String }
++    if mirrorVersion == version {
++      repairPreinstalledFiles(dest: mirror, name: name, version: version)
++      return
++    }
++    let source = store.appendingPathComponent("generations/\(target)", isDirectory: true)
++    do {
++      try? fm.removeItem(at: mirror)
++      try fm.createDirectory(at: mirror.deletingLastPathComponent(), withIntermediateDirectories: true)
++      if fm.fileExists(atPath: source.appendingPathComponent("package.json").path) {
++        try fm.copyItem(at: source, to: mirror)
++      } else if let bundled = Bundle.main.url(forResource: name, withExtension: nil, subdirectory: "dsh-runtime/plugins") {
++        try fm.copyItem(at: bundled, to: mirror)
++      } else { return }
++      _ = appendLog("[dsh-app] dsh-purge-community mirrored into profile node_modules", stream: "system")
++    } catch {
++      _ = appendLog("[dsh-app] dsh-purge-community mirror failed: \(error.localizedDescription)", stream: "system")
 +    }
 +  }
 +
@@ -320,6 +363,7 @@ diff --git a/app/ios/Runner/EngineChannel.swift b/app/ios/Runner/EngineChannel.s
 +        _ = appendLog("[dsh-app] preinstalled \(name) seed failed: \(error.localizedDescription)", stream: "system")
 +      }
 +    }
++    mirrorPurgeIntoProfileNodeModules(profile: profile, store: store, packages: packages)
 +    if activeChanged {
 +      do {
 +        try fm.createDirectory(at: store, withIntermediateDirectories: true)
